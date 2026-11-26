@@ -10,6 +10,7 @@ import {
   evaluateFacePartConsistency,
 } from './faceNetMatcher';
 import {
+  FACE_CROP_SSD_FIRST_ENABLED,
   FACE_DIAGNOSTICS_ENABLED,
   FACE_SELF_HOSTED_MODELS_ENABLED,
   FACE_STARTUP_OPTIMIZATIONS_ENABLED,
@@ -49,7 +50,7 @@ export function ensureFaceNetModels(): Promise<void> {
       if (!faceapi.nets.tinyFaceDetector.isLoaded && !faceapi.nets.ssdMobilenetv1.isLoaded) {
         throw new Error('Face detection models could not be loaded.');
       }
-      if (FACE_STARTUP_OPTIMIZATIONS_ENABLED) return warmUpFaceNetModels();
+      return warmUpFaceNetModels();
     }).catch(error => {
       modelsPromise = null;
       throw error;
@@ -67,26 +68,34 @@ export function ensureFaceNetModels(): Promise<void> {
   return modelsPromise;
 }
 
-async function warmUpFaceNetModels(): Promise<void> {
+export async function warmUpFaceNetModels(): Promise<void> {
   const warmupFrame = document.createElement('canvas');
   warmupFrame.width = 320;
   warmupFrame.height = 320;
 
-  if (faceapi.nets.tinyFaceDetector.isLoaded) {
-    await faceapi.detectAllFaces(
-      warmupFrame,
-      new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: MIN_LIVE_DETECTION_SCORE })
-    );
+  try {
+    if (faceapi.nets.tinyFaceDetector.isLoaded) {
+      await faceapi.detectAllFaces(
+        warmupFrame,
+        new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: MIN_LIVE_DETECTION_SCORE })
+      );
+    }
+    if (faceapi.nets.ssdMobilenetv1.isLoaded) {
+      await faceapi.detectAllFaces(
+        warmupFrame,
+        new faceapi.SsdMobilenetv1Options({ minConfidence: MIN_LIVE_DETECTION_SCORE })
+      );
+    }
+    if (typeof faceapi.nets.faceLandmark68Net?.forward === 'function') {
+      const landmarks = await faceapi.nets.faceLandmark68Net.forward(warmupFrame);
+      landmarks?.dispose?.();
+    }
+    if (typeof faceapi.nets.faceRecognitionNet?.computeFaceDescriptor === 'function') {
+      await faceapi.nets.faceRecognitionNet.computeFaceDescriptor(warmupFrame);
+    }
+  } catch {
+    // Warm-up is best-effort; model loading already succeeded.
   }
-  if (faceapi.nets.ssdMobilenetv1.isLoaded) {
-    await faceapi.detectAllFaces(
-      warmupFrame,
-      new faceapi.SsdMobilenetv1Options({ minConfidence: MIN_LIVE_DETECTION_SCORE })
-    );
-  }
-  const landmarks = await faceapi.nets.faceLandmark68Net.forward(warmupFrame);
-  landmarks.dispose();
-  await faceapi.nets.faceRecognitionNet.computeFaceDescriptor(warmupFrame);
 }
 
 export type FaceDescriptorMode = 'legacy' | 'landmark_aligned' | 'keypoint_aligned';
@@ -165,7 +174,13 @@ export function loadImage(url: string): Promise<HTMLImageElement> {
     if (url.startsWith('http://') || url.startsWith('https://')) {
       img.crossOrigin = 'anonymous';
     }
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      if (typeof img.decode === 'function') {
+        img.decode().then(() => resolve(img)).catch(() => resolve(img));
+      } else {
+        resolve(img);
+      }
+    };
     img.onerror = () => reject(new Error(`Image load failed: ${url.substring(0, 60)}...`));
     img.src = url;
   });
@@ -980,6 +995,8 @@ export async function describePaddedFaceCrop(
     shouldStop?: () => boolean;
     logAttempts?: boolean;
     onConsoleLogDuration?: (durationMs: number) => void;
+    forceFullChain?: boolean;
+    ssdFirst?: boolean;
   }
 ): Promise<FaceRegionRecognitionResult> {
   const startedAt = performance.now();
@@ -1011,14 +1028,27 @@ export async function describePaddedFaceCrop(
       detectorInputSize: detector === 'tiny' ? detectorInputSize : undefined,
       ...extra,
     });
-    try {
-      if (detector === 'tiny' && !faceapi.nets.tinyFaceDetector.isLoaded) {
+    const runSingleDetector = async (
+      det: 'tiny' | 'ssd',
+      scoreThreshold: number,
+      detectorInputSize: number
+    ): Promise<{
+      status: FaceRegionRecognitionResult['status'];
+      reason?: string;
+      detection?: {
+        box: { x: number; y: number; width: number; height: number };
+        landmarks: { x: number; y: number; }[];
+        descriptor: Float32Array;
+        score: number;
+      };
+    }> => {
+      if (det === 'tiny' && !faceapi.nets.tinyFaceDetector.isLoaded) {
         throw new Error('TinyFaceDetector is not loaded.');
       }
-      if (detector === 'ssd' && !faceapi.nets.ssdMobilenetv1.isLoaded) {
+      if (det === 'ssd' && !faceapi.nets.ssdMobilenetv1.isLoaded) {
         throw new Error('SSD Mobilenet is not loaded.');
       }
-      const detectorOptions = detector === 'tiny'
+      const detectorOptions = det === 'tiny'
         ? new faceapi.TinyFaceDetectorOptions({ inputSize: detectorInputSize, scoreThreshold })
         : new faceapi.SsdMobilenetv1Options({ minConfidence: scoreThreshold });
       const detection = await faceapi
@@ -1027,7 +1057,7 @@ export async function describePaddedFaceCrop(
         .withFaceDescriptor();
       if (!detection) {
         record('no_face_in_crop');
-        return { region, status: 'failed', reason: 'no_face_in_crop', durationMs: 0 };
+        return { status: 'failed', reason: 'no_face_in_crop' };
       }
       const rejection = getQualityRejection(detection, scoreThreshold, MIN_LIVE_RECOGNITION_FACE_SIZE_PX);
       if (rejection) {
@@ -1065,12 +1095,11 @@ export async function describePaddedFaceCrop(
           });
           options.onConsoleLogDuration?.(performance.now() - logStartedAt);
         }
-        return { region, status: 'quality_rejected', reason: rejection, durationMs: 0 };
+        return { status: 'quality_rejected', reason: rejection };
       }
       record(null);
       const box = detection.detection.box;
       return {
-        region,
         status: 'descriptor',
         detection: {
           box: { x: targetX + box.x, y: targetY + box.y, width: box.width, height: box.height },
@@ -1078,9 +1107,38 @@ export async function describePaddedFaceCrop(
           descriptor: detection.descriptor,
           score: detection.detection.score,
         },
-        durationMs: 0,
-        source: 'crop',
       };
+    };
+    try {
+      const ssdFirst = (options?.ssdFirst ?? FACE_CROP_SSD_FIRST_ENABLED) &&
+        detector === 'tiny' &&
+        faceapi.nets.ssdMobilenetv1.isLoaded;
+      if (ssdFirst) {
+        const ssdResult = await runSingleDetector('ssd', scoreThreshold, 416);
+        if (ssdResult.status === 'descriptor') {
+          return {
+            region,
+            status: 'descriptor',
+            detection: ssdResult.detection!,
+            durationMs: 0,
+            source: 'crop',
+          };
+        }
+        if (ssdResult.status === 'quality_rejected') {
+          return { region, status: 'quality_rejected', reason: ssdResult.reason as FaceRegionQualityRejection, durationMs: 0 };
+        }
+      }
+      const result = await runSingleDetector(detector, scoreThreshold, detectorInputSize);
+      if (result.status === 'descriptor') {
+        return {
+          region,
+          status: 'descriptor',
+          detection: result.detection!,
+          durationMs: 0,
+          source: 'crop',
+        };
+      }
+      return { region, status: result.status, reason: result.reason ?? 'failed', durationMs: 0 } as unknown as FaceRegionRecognitionResult;
     } catch (error) {
       record('inference_error', {
         error: error instanceof Error ? error.message : String(error),
@@ -1114,9 +1172,12 @@ export async function describePaddedFaceCrop(
       durationMs: 0,
     }, 'initial');
   }
-  const defaultOrder: FaceCropRetryStep[] = options?.preferredStep
-    ? [options.preferredStep, 'initial', 'larger_padding_40', 'lower_score', 'ssd_mobilenet']
-    : ['initial', 'larger_padding_40', 'lower_score', 'ssd_mobilenet'];
+  const forceFullChain = Boolean(options?.forceFullChain);
+  const defaultOrder: FaceCropRetryStep[] = forceFullChain
+    ? ['initial', 'larger_padding_40', 'lower_score', 'ssd_mobilenet']
+    : options?.preferredStep
+      ? [options.preferredStep, 'initial', 'larger_padding_40', 'lower_score', 'ssd_mobilenet']
+      : ['initial', 'larger_padding_40', 'lower_score', 'ssd_mobilenet'];
   const order = defaultOrder.filter((step, index) => defaultOrder.indexOf(step) === index);
   const maxDetectorPasses = options?.maxDetectorPasses === undefined
     ? Number.POSITIVE_INFINITY
@@ -1159,7 +1220,7 @@ export async function describePaddedFaceCrop(
       retryCrop = document.createElement('canvas');
       retryCrop.width = right - retryX;
       retryCrop.height = bottom - retryY;
-      const context = retryCrop.getContext('2d');
+      const context = retryCrop.getContext('2d', { willReadFrequently: true });
       if (!context || retryCrop.width <= 0 || retryCrop.height <= 0) {
         throw new Error('Could not create the larger padded face crop.');
       }
@@ -1192,9 +1253,13 @@ export async function describePaddedFaceCrop(
 
   let detectorPasses = 0;
   for (const step of order) {
-    if (options?.shouldStop?.()) return stopForBudget();
+    const mustTryNoFaceRecovery = result.status === 'failed' &&
+      result.reason === 'no_face_in_crop' &&
+      (step === 'larger_padding_40' || step === 'lower_score') &&
+      !attempts.some(attempt => attempt.step === step);
+    if (options?.shouldStop?.() && !mustTryNoFaceRecovery) return stopForBudget();
     if (step === 'ssd_mobilenet' && (!faceapi.nets.ssdMobilenetv1.isLoaded || initialDetector === 'ssd')) continue;
-    if (detectorPasses >= maxDetectorPasses) break;
+    if (detectorPasses >= maxDetectorPasses && !mustTryNoFaceRecovery) break;
     const isInitial = step === 'initial';
     const needsLargerCrop = !isInitial;
     if (needsLargerCrop && !makeLargerCrop()) {
@@ -1304,6 +1369,60 @@ export async function compareFacePaddingDescriptors(
     distance: twenty && forty ? euclideanDistance(twenty, forty) : null,
     twentyPercent: Boolean(twenty),
     fortyPercent: Boolean(forty),
+  };
+}
+
+export async function compareCropDescriptorChains(
+  region: FaceDetectionRegion,
+  input: HTMLVideoElement | HTMLCanvasElement,
+  crop: HTMLCanvasElement,
+  cropX: number,
+  cropY: number,
+  storedDescriptors: Float32Array[],
+  minScore = MIN_LIVE_DETECTION_SCORE
+): Promise<{
+  oldChainDescriptor: Float32Array | null;
+  ssdFirstDescriptor: Float32Array | null;
+  distanceBetween: number | null;
+  minDistanceOldToStored: number | null;
+  minDistanceSsdToStored: number | null;
+  stop: boolean;
+}> {
+  const minDistanceToStored = (descriptor: Float32Array | null): number | null => {
+    if (!descriptor || storedDescriptors.length === 0) return null;
+    let min: number | null = null;
+    for (const stored of storedDescriptors) {
+      const d = euclideanDistance(descriptor, stored);
+      if (min === null || d < min) min = d;
+    }
+    return min;
+  };
+
+  const oldChain = await describePaddedFaceCrop(region, crop, cropX, cropY, minScore, input, true, {
+    ssdFirst: false,
+    forceFullChain: false,
+    logAttempts: false,
+  });
+  const ssdFirstResult = await describePaddedFaceCrop(region, crop, cropX, cropY, minScore, input, true, {
+    ssdFirst: true,
+    forceFullChain: false,
+    logAttempts: false,
+  });
+
+  const oldDescriptor = oldChain.status === 'descriptor' ? oldChain.detection.descriptor : null;
+  const ssdDescriptor = ssdFirstResult.status === 'descriptor' ? ssdFirstResult.detection.descriptor : null;
+  const distanceBetween = oldDescriptor && ssdDescriptor
+    ? euclideanDistance(oldDescriptor, ssdDescriptor)
+    : null;
+  const stop = distanceBetween !== null && distanceBetween > 0.15;
+
+  return {
+    oldChainDescriptor: oldDescriptor,
+    ssdFirstDescriptor: ssdDescriptor,
+    distanceBetween,
+    minDistanceOldToStored: minDistanceToStored(oldDescriptor),
+    minDistanceSsdToStored: minDistanceToStored(ssdDescriptor),
+    stop,
   };
 }
 
@@ -1491,7 +1610,14 @@ async function extractDescriptorFromImageWithDiagnostics(
   const canvas = renderToCanvas(img, 1.0);
   const primary = await runPass('initial', canvas);
   if (primary.detection) return { descriptor: primary.detection.descriptor, failure: null };
-  if (budget.remaining <= 0) return { descriptor: null, failure: primary.failure };
+  if (budget.remaining <= 0) {
+    // Retry at a lower score threshold before giving up.
+    const lowScoreBudget: FaceDescriptorPassBudget = { remaining: 1 };
+    const lowCanvas = renderToCanvas(img, 1.0);
+    const lowPass = await detectAccurateFaceWithDiagnostics(lowCanvas, Math.min(minScore, 0.3), lowScoreBudget, 'initial');
+    if (lowPass.detection) return { descriptor: lowPass.detection.descriptor, failure: null };
+    return { descriptor: null, failure: primary.failure };
+  }
 
   const enhanced = renderToCanvas(img, 0.7);
   const boosted = await runPass('enhanced', enhanced);
@@ -1514,6 +1640,7 @@ export async function extractDescriptorsFromBlobsWithDiagnostics(
   options?: FaceDescriptorExtractionOptions
 ): Promise<FaceDescriptorExtractionAttempt[]> {
   await ensureFaceNetModels();
+  await warmUpFaceNetModels().catch(() => undefined);
   const attempts: FaceDescriptorExtractionAttempt[] = [];
 
   for (const blob of blobs) {
@@ -1526,6 +1653,65 @@ export async function extractDescriptorsFromBlobsWithDiagnostics(
       attempts.push({ descriptor: null, failure: 'inference_failed' });
     } finally {
       URL.revokeObjectURL(url);
+    }
+  }
+
+  return attempts;
+}
+
+async function extractDescriptorFromCanvasWithDiagnostics(
+  canvas: HTMLCanvasElement,
+  minScore: number,
+  options?: FaceDescriptorExtractionOptions
+): Promise<FaceDescriptorExtractionAttempt> {
+  const budget: FaceDescriptorPassBudget = {
+    remaining: options?.maxPasses === undefined
+      ? Number.POSITIVE_INFINITY
+      : Math.min(2, Math.max(1, Math.floor(options.maxPasses))),
+    onPassStart: options?.onPassStart,
+    onPassComplete: options?.onPassComplete,
+  };
+  const runPass = async (
+    step: FaceDescriptorExtractionPass['step'],
+    targetCanvas: HTMLCanvasElement
+  ) => {
+    return detectAccurateFaceWithDiagnostics(targetCanvas, minScore, budget, step);
+  };
+  const primary = await runPass('initial', canvas);
+  if (primary.detection) return { descriptor: primary.detection.descriptor, failure: null };
+  if (budget.remaining <= 0) return { descriptor: null, failure: primary.failure };
+
+  const enhanced = document.createElement('canvas');
+  enhanced.width = Math.max(1, Math.round(canvas.width * 0.7));
+  enhanced.height = Math.max(1, Math.round(canvas.height * 0.7));
+  const ctx = enhanced.getContext('2d', { willReadFrequently: true });
+  if (ctx) {
+    ctx.drawImage(canvas, 0, 0, enhanced.width, enhanced.height);
+  }
+  const boosted = await runPass('enhanced', enhanced);
+  if (boosted.detection) return { descriptor: boosted.detection.descriptor, failure: null };
+
+  const failures = [primary.failure, boosted.failure];
+  return {
+    descriptor: null,
+    failure: failures.find(reason => reason && reason !== 'no_face_detected') ?? 'no_face_detected',
+  };
+}
+
+export async function extractDescriptorsFromCanvasesWithDiagnostics(
+  canvases: HTMLCanvasElement[],
+  options?: FaceDescriptorExtractionOptions
+): Promise<FaceDescriptorExtractionAttempt[]> {
+  await ensureFaceNetModels();
+  await warmUpFaceNetModels().catch(() => undefined);
+  const attempts: FaceDescriptorExtractionAttempt[] = [];
+ 
+  for (const canvas of canvases) {
+    try {
+      attempts.push(await extractDescriptorFromCanvasWithDiagnostics(canvas, MIN_PHOTO_DETECTION_SCORE, options));
+    } catch (error) {
+      console.warn('[FaceNet] Skipping a registration canvas that could not be converted to a descriptor:', error);
+      attempts.push({ descriptor: null, failure: 'inference_failed' });
     }
   }
 

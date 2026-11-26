@@ -20,6 +20,7 @@ import {
   detectAccurateFace,
   detectLiveFaceRegions,
   compareFacePaddingDescriptors,
+  compareCropDescriptorChains,
   analyzeFaceRegionQuality,
   describePaddedFaceCrop,
   ensureFaceNetModels,
@@ -32,6 +33,7 @@ import {
   type FaceCropRetryAttempt,
   type FaceCropRetryStep,
 } from '../lib/faceNetEngine';
+import { unknownFaceCapture } from '../lib/unknownFaceCapture';
 import {
   assignFaceDetectionTracks,
   canFastConfirmFaceMatch,
@@ -44,11 +46,14 @@ import {
 import { releaseFaceScan, tryAcquireFaceScan } from '../lib/faceScanLock';
 import { faceBoxOverlap } from '@/lib/faceOverlayGeometry';
 import {
+  FACE_CROP_SSD_FIRST_ENABLED,
   FACE_DIAGNOSTICS_ENABLED,
   FACE_ATTEMPT_LOGS_ENABLED,
   FACE_CROP_RETRY_DIAGNOSTICS_ENABLED,
   FACE_CROP_PADDING_COMPARISON_ENABLED,
   FACE_CROP_ADAPTIVE_RETRY_ENABLED,
+  FACE_DECOUPLED_BOXES_ENABLED,
+  FACE_LIVENESS_MODE,
   FACE_MOTION_OPTIMIZATIONS_ENABLED,
   FACE_STARTUP_OPTIMIZATIONS_ENABLED,
   getFaceCropDetectorInputSize,
@@ -57,10 +62,12 @@ import {
   isMobileDevice,
   isMobileFaceOptimizationActive,
 } from '../lib/faceOptimizationFlags';
+import { FaceLivenessShadowObserver } from '../lib/faceLivenessShadow';
 import {
   estimateScrfdPose,
   getFaceYawBucket,
   getMedianAndP90,
+  getMedianAndP95,
   type FaceYawBucket,
 } from '../lib/faceRecognitionDiagnostics';
 
@@ -215,7 +222,8 @@ export function useFaceRecognition(
   videoRef: React.RefObject<HTMLVideoElement | null>,
   active: boolean,
   detectedFaceBoxesRef?: LiveFaceBoxesRef,
-  detectionFrameRef?: LiveDetectionFrameRef
+  detectionFrameRef?: LiveDetectionFrameRef,
+  _cameraId = 'cam-01'
 ): UseFaceRecognitionReturn {
   const [isLoading, setIsLoading] = useState(false);
   const [isReady, setIsReady] = useState(false);
@@ -255,6 +263,16 @@ export function useFaceRecognition(
   const isLiveRef = useRef(false);
   const studentsRef = useRef<any[]>([]);
   const lastConfirmedMatchRef = useRef<{ student: RecognizedStudent; timestamp: number } | null>(null);
+  const lastSuccessfulCropExtractionRef = useRef<{
+    region: FaceDetectionRegion;
+    input: HTMLVideoElement | HTMLCanvasElement;
+    crop: HTMLCanvasElement;
+    cropX: number;
+    cropY: number;
+    descriptor: Float32Array;
+  } | null>(null);
+
+  const unknownCapture = unknownFaceCapture;
 
   const retryInitialization = useCallback(() => {
     setError(null);
@@ -684,8 +702,29 @@ export function useFaceRecognition(
         let cropAttemptLogCount = 0;
         let performanceWindowStartedAt = performance.now();
         let scansInPerformanceWindow = 0;
+        let facesInPerformanceWindow = 0;
         let updatesInPerformanceWindow = 0;
         let scanDurationInPerformanceWindow = 0;
+        const livenessShadowPerformanceSamples: number[] = [];
+        let scanScheduledAt: number | null = null;
+        let scanLockRejections = 0;
+        let scanPreconditionSkips = 0;
+        let scanLockRejectedAt: number | null = null;
+        const scanScheduleWaitSamples: number[] = [];
+        const scanLockWaitSamples: number[] = [];
+        const snapshotToCropSamples: number[] = [];
+        const detectionToCropSamples: number[] = [];
+        const faceLivenessShadowObserver = FACE_LIVENESS_MODE === 'shadow'
+          ? new FaceLivenessShadowObserver()
+          : null;
+        const faceLivenessShadowMotionSamples: number[] = [];
+        const faceLivenessShadowDiscarded: Record<string, number> = {};
+        const faceLivenessShadowBaselines: Record<string, number> = {};
+        const faceLivenessShadowTrackIds = new Set<string>();
+        let faceLivenessShadowTrackObservations = 0;
+        let faceLivenessShadowKeypointSamples = 0;
+        let faceLivenessShadowSkippedMissingTrack = 0;
+        let facesInDiagnosticsWindow = 0;
         const scanTimingSamples: Array<Record<string, number>> = [];
         let previousSummaryLoggingMs = 0;
         const motionScanDurations: number[] = [];
@@ -719,9 +758,15 @@ export function useFaceRecognition(
             .map(step => [step, []])
         );
         const lastSuccessfulCropStepByTrack = new Map<string, FaceCropRetryStep>();
+        const preferredStepConsecutiveFailures = new Map<string, number>();
         const paddingComparisonAtByTrack = new Map<string, number>();
         let successfulExtractionsInWindow = 0;
         let detectorPassesForSuccessfulExtractionsInWindow = 0;
+        const padShadowDescriptorOutcomes = { descriptor: 0, failed: 0, quality_rejected: 0, skipped: 0 };
+        const padShadowCropFailureCounts: Record<string, number> = {};
+        const padShadowCropSuccessByStep: Record<string, number> = {};
+        let padShadowCropAttemptCount = 0;
+        let padShadowScansWithFaces = 0;
         const mobileQualityCanvasPool: HTMLCanvasElement[] = [];
         const cropAttemptCounts = {
           no_face_in_crop: 0,
@@ -740,6 +785,7 @@ export function useFaceRecognition(
         const scheduleScan = (delay: number) => {
           cancelScheduledScan();
           if (shouldPause()) return;
+          scanScheduledAt = performance.now() + Math.max(0, delay);
           const startOnVideoFrame = () => {
             if (cancelled || shouldPause()) return;
             const video = videoRef.current;
@@ -760,11 +806,21 @@ export function useFaceRecognition(
         };
         const scanFrame = async () => {
           const scanStartedAt = performance.now();
+          const scheduleWaitMs = scanScheduledAt === null
+            ? 0
+            : Math.max(0, scanStartedAt - scanScheduledAt);
+          if (FACE_DIAGNOSTICS_ENABLED) scanScheduleWaitSamples.push(scheduleWaitMs);
+          scanScheduledAt = null;
           let scanSnapshotStartedAt: number | null = null;
           const scanTimings = {
+            scheduleWaitMs,
+            detectionResultToScanStartMs: 0,
             snapshotMs: 0,
             scrfdMs: 0,
             qualityMs: 0,
+            livenessShadowMs: 0,
+            snapshotToCropMs: 0,
+            detectionToCropMs: 0,
             initialMs: 0,
             larger_padding_40Ms: 0,
             lower_scoreMs: 0,
@@ -775,6 +831,7 @@ export function useFaceRecognition(
             scanMs: 0,
             consoleLoggingMs: 0,
           };
+          let scanFaceCount = 0;
           let scanConsoleLoggingMs = 0;
           const logScanConsole = (log: () => void) => {
             const logStartedAt = performance.now();
@@ -787,11 +844,25 @@ export function useFaceRecognition(
             shouldPause() ||
             !video ||
             galleryRef.current.length === 0 ||
-            video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
-            !tryAcquireFaceScan(processingRef)
+            video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
           ) {
+            if (!cancelled) {
+              scanPreconditionSkips++;
+              scheduleScan(SCAN_INTERVAL_MS);
+            }
+            return;
+          }
+          if (!tryAcquireFaceScan(processingRef)) {
+            scanLockRejections++;
+            scanLockRejectedAt ??= scanStartedAt;
             if (!cancelled) scheduleScan(SCAN_INTERVAL_MS);
             return;
+          }
+          if (scanLockRejectedAt !== null) {
+            if (FACE_DIAGNOSTICS_ENABLED) {
+              scanLockWaitSamples.push(scanStartedAt - scanLockRejectedAt);
+            }
+            scanLockRejectedAt = null;
           }
 
           try {
@@ -801,11 +872,12 @@ export function useFaceRecognition(
             let detectorDurationMs: number | null = null;
             let extractedIndices = new Set<number>();
             const motionEnabled = FACE_MOTION_OPTIMIZATIONS_ENABLED && Boolean(detectionFrameRef);
+            const useDetectionSnapshot = motionEnabled;
             let frameSource: HTMLVideoElement | HTMLCanvasElement = video;
             let frameCapturedAt = performance.now();
             let detectionFrame: LiveDetectionFrameRef['current'] = null;
 
-            if (motionEnabled) {
+            if (useDetectionSnapshot) {
               const frame = detectionFrameRef!.current;
               if (!frame || frame.frameId === lastMotionFrameIdRef.current) return;
               lastMotionFrameIdRef.current = frame.frameId;
@@ -813,7 +885,7 @@ export function useFaceRecognition(
               if (frame) {
                 frameSource = frame.source;
                 frameCapturedAt = frame.capturedAt;
-                scanSnapshotStartedAt = frame.capturedAt;
+                if (motionEnabled) scanSnapshotStartedAt = frame.capturedAt;
                 regions = frame.boxes.map(box => ({
                   ...box,
                   detectorSource: box.detectorSource ?? 'scrfd',
@@ -838,7 +910,7 @@ export function useFaceRecognition(
               }
             }
             if (motionEnabled && frameSource instanceof HTMLCanvasElement) {
-              const priorTracks = faceTracksRef.current.filter(track => track.missedFrames === 0);
+              const priorTracks = faceTracksRef.current.filter(track => track.missedFrames <= 1);
               const assignments = assignFaceDetectionTracks(
                 regions.map(({ x, y, width, height }) => ({ x, y, width, height })),
                 priorTracks.map(track => ({ ...track, studentId: track.confirmedStudent?.id ?? null })),
@@ -864,11 +936,12 @@ export function useFaceRecognition(
                   predicted.x + predicted.width > frameSource.width ||
                   predicted.y + predicted.height > frameSource.height
                 ) continue;
-                regions.push({
-                  ...predicted,
-                  detectorSource: track.detectorSource,
-                  predicted: true,
-                });
+              regions.push({
+                ...predicted,
+                detectorSource: 'fallback',
+                predicted: true,
+                landmarks: undefined,
+              });
               }
             }
             if (regions.length === 0 && !detectedFaceBoxesRef) {
@@ -882,6 +955,11 @@ export function useFaceRecognition(
             }
 
             const timestamp = Date.now();
+            const detectionResultAt = detectionFrame?.resultArrivedAt ??
+              regions.find(region => region.detectionResultAt !== undefined)?.detectionResultAt;
+            if (detectionResultAt !== undefined) {
+              scanTimings.detectionResultToScanStartMs = Math.max(0, scanStartedAt - detectionResultAt);
+            }
             if (FACE_DIAGNOSTICS_ENABLED && regions.length > 0) {
               const capturedAt = detectionFrame?.capturedAt ??
                 regions.find(region => region.frameCapturedAt !== undefined)?.frameCapturedAt ??
@@ -917,7 +995,7 @@ export function useFaceRecognition(
                 crop.width = Math.max(1, Math.min(sourceWidth || 640, Math.ceil(region.x + region.width + paddingX)) - cropX);
                 crop.height = Math.max(1, Math.min(sourceHeight || 480, Math.ceil(region.y + region.height + paddingY)) - cropY);
                 try {
-                  crop.getContext('2d')?.drawImage(frameSource, cropX, cropY, crop.width, crop.height, 0, 0, crop.width, crop.height);
+                  crop.getContext('2d', { willReadFrequently: true })?.drawImage(frameSource, cropX, cropY, crop.width, crop.height, 0, 0, crop.width, crop.height);
                 } catch (cropError) {
                   if (import.meta.env.DEV) {
                     console.warn('[FaceRecognition] Could not copy fallback face crop:', cropError);
@@ -1029,9 +1107,12 @@ export function useFaceRecognition(
               extractedIndices = new Set(selectedIndices);
               if (motionEnabled) {
                 selectedIndices.sort((a, b) => {
+                  const aPredicted = regions[a]!.predicted ? 1 : 0;
+                  const bPredicted = regions[b]!.predicted ? 1 : 0;
                   const aConfirmed = provisionalTracks[a]?.confirmedStudent ? 1 : 0;
                   const bConfirmed = provisionalTracks[b]?.confirmedStudent ? 1 : 0;
-                  return aConfirmed - bConfirmed ||
+                  return aPredicted - bPredicted ||
+                    aConfirmed - bConfirmed ||
                     regions[b]!.width * regions[b]!.height - regions[a]!.width * regions[a]!.height;
                 });
               }
@@ -1046,6 +1127,51 @@ export function useFaceRecognition(
                 descriptorRotationCursorRef.current = budgetRotationStart;
               }
               scanTimings.trackingMs += performance.now() - provisionalTrackingStartedAt;
+              if (faceLivenessShadowObserver) {
+                const shadowStartedAt = performance.now();
+                const activeTrackIds = new Set<string>();
+                const observedShadowTracks = new Set<string>();
+                const shadowRegionByTrack = new Map<string, FaceDetectionRegion>();
+                regions.forEach((region, index) => {
+                  const track = provisionalTracks[index];
+                  if (!track) return;
+                  activeTrackIds.add(track.id);
+                  if (
+                    !shadowRegionByTrack.has(track.id) &&
+                    !region.predicted &&
+                    region.detectorSource === 'scrfd'
+                  ) {
+                    shadowRegionByTrack.set(track.id, region);
+                  }
+                });
+                for (const [trackId, region] of shadowRegionByTrack) {
+                  if (observedShadowTracks.has(trackId)) continue;
+                  const track = provisionalTracks.find(candidate => candidate?.id === trackId);
+                  if (!track) continue;
+                  observedShadowTracks.add(trackId);
+                  faceLivenessShadowTrackIds.add(trackId);
+                  faceLivenessShadowTrackObservations++;
+                  const observation = faceLivenessShadowObserver.observe(
+                    trackId,
+                    track.confirmedStudent?.id ?? (track.candidateStudentId || null),
+                    region,
+                    timestamp
+                  );
+                  if (observation.status === 'observed') {
+                    faceLivenessShadowKeypointSamples++;
+                    faceLivenessShadowMotionSamples.push(observation.normalizedLandmarkMotion);
+                  } else if (observation.status === 'unavailable') {
+                    faceLivenessShadowDiscarded[observation.reason] =
+                      (faceLivenessShadowDiscarded[observation.reason] ?? 0) + 1;
+                  } else {
+                    faceLivenessShadowKeypointSamples++;
+                    faceLivenessShadowBaselines[observation.reason] =
+                      (faceLivenessShadowBaselines[observation.reason] ?? 0) + 1;
+                  }
+                }
+                faceLivenessShadowObserver.retainTracks(activeTrackIds, timestamp);
+                scanTimings.livenessShadowMs += performance.now() - shadowStartedAt;
+              }
               setIsAnalyzing(true);
               setRecognizedFaces(regions.map((region, index) => ({
                 id: `scan-${Math.round(performance.now())}-${index}`,
@@ -1067,6 +1193,22 @@ export function useFaceRecognition(
                 const extractionQuality = bestCandidate?.quality ?? current;
                 const extractionRegion = bestCandidate?.region ?? regions[index]!;
                 const extractionSource = bestCandidate?.source ?? frameSource;
+                const extractionCapturedAt = bestCandidate?.capturedAt ??
+                  extractionRegion.frameCapturedAt ??
+                  frameCapturedAt;
+                const cropStartedAt = performance.now();
+                if (extractionSource instanceof HTMLCanvasElement || bestCandidate) {
+                  const snapshotToCropMs = Math.max(0, cropStartedAt - extractionCapturedAt);
+                  scanTimings.snapshotToCropMs += snapshotToCropMs;
+                  if (FACE_DIAGNOSTICS_ENABLED) snapshotToCropSamples.push(snapshotToCropMs);
+                } else {
+                  const detectionAt = extractionRegion.detectionResultAt ??
+                    extractionRegion.frameCapturedAt ??
+                    frameCapturedAt;
+                  const detectionToCropMs = Math.max(0, cropStartedAt - detectionAt);
+                  scanTimings.detectionToCropMs += detectionToCropMs;
+                  if (FACE_DIAGNOSTICS_ENABLED) detectionToCropSamples.push(detectionToCropMs);
+                }
                 const allowRetries = FACE_CROP_ADAPTIVE_RETRY_ENABLED ||
                   motionEnabled ||
                   !track?.lastRetrySequenceAt ||
@@ -1079,6 +1221,34 @@ export function useFaceRecognition(
                     usedBestFrame: Boolean(bestCandidate && bestCandidate.capturedAt !== frameCapturedAt),
                   }));
                 }
+                const useMotionCropBudget = motionEnabled;
+                const consecutiveFailures = track ? (preferredStepConsecutiveFailures.get(track.id) ?? 0) : 0;
+                const restartFromTop = consecutiveFailures >= 2;
+                const cropRetryOptions = FACE_CROP_ADAPTIVE_RETRY_ENABLED || motionEnabled || FACE_CROP_RETRY_DIAGNOSTICS_ENABLED
+                  ? {
+                      preferredStep: (motionEnabled || FACE_CROP_ADAPTIVE_RETRY_ENABLED) && track && !restartFromTop
+                        ? lastSuccessfulCropStepByTrack.get(track.id)
+                        : undefined,
+                      forceFullChain: restartFromTop,
+                      // When the SSD-first flag is on, try SSD MobileNet on the same padded crop first,
+                      // falling back to the default tiny detector for the initial step.
+                      ssdFirst: FACE_CROP_SSD_FIRST_ENABLED && !restartFromTop,
+                      // Motion path needs bounds but must still allow 40% crop + lower-score recovery for moving subjects.
+                      maxDetectorPasses: 4,
+                      detectorInputSize: getFaceCropDetectorInputSize(),
+                      shouldStop: () => {
+                        const singleFace = selectedIndices.length <= 1;
+                        const limitMs = useMotionCropBudget
+                          ? (singleFace ? (isMobileDevice() ? 450 : 700) : (isMobileDevice() ? 280 : 450))
+                          : (singleFace ? (isMobileDevice() ? 600 : 900) : (isMobileDevice() ? 900 : 1200));
+                        return performance.now() - extractionBudgetStartedAt >= limitMs;
+                      },
+                      logAttempts: FACE_ATTEMPT_LOGS_ENABLED,
+                      onConsoleLogDuration: (duration: number) => {
+                        scanConsoleLoggingMs += duration;
+                      },
+                    }
+                  : undefined;
                 const result = await describePaddedFaceCrop(
                   extractionRegion,
                   extractionQuality.crop,
@@ -1087,22 +1257,7 @@ export function useFaceRecognition(
                   undefined,
                   extractionSource,
                   allowRetries,
-                  FACE_CROP_ADAPTIVE_RETRY_ENABLED || motionEnabled || FACE_CROP_RETRY_DIAGNOSTICS_ENABLED
-                    ? {
-                        preferredStep: (motionEnabled || FACE_CROP_ADAPTIVE_RETRY_ENABLED) && track
-                          ? lastSuccessfulCropStepByTrack.get(track.id)
-                          : undefined,
-                        maxDetectorPasses: motionEnabled || FACE_CROP_ADAPTIVE_RETRY_ENABLED ? 2 : undefined,
-                        detectorInputSize: getFaceCropDetectorInputSize(),
-                        shouldStop: motionEnabled || FACE_CROP_ADAPTIVE_RETRY_ENABLED
-                          ? () => performance.now() - extractionBudgetStartedAt >= (isMobileDevice() ? 90 : 120)
-                          : undefined,
-                        logAttempts: FACE_ATTEMPT_LOGS_ENABLED,
-                        onConsoleLogDuration: duration => {
-                          scanConsoleLoggingMs += duration;
-                        },
-                      }
-                    : undefined
+                  cropRetryOptions
                 );
                 const retryAttempts = result.retryAttempts ?? [];
                 if (retryAttempts.length) {
@@ -1124,6 +1279,16 @@ export function useFaceRecognition(
                   }));
                 }
                 result.region = regions[index]!;
+                if (result.status === 'descriptor') {
+                  lastSuccessfulCropExtractionRef.current = {
+                    region: extractionRegion,
+                    input: extractionSource,
+                    crop: extractionQuality.crop,
+                    cropX: extractionQuality.cropX,
+                    cropY: extractionQuality.cropY,
+                    descriptor: result.detection.descriptor,
+                  };
+                }
                 return result;
               };
               let selectedResults: FaceRegionRecognitionResult[];
@@ -1131,7 +1296,13 @@ export function useFaceRecognition(
               if (motionEnabled || FACE_CROP_ADAPTIVE_RETRY_ENABLED) {
                 selectedResults = [];
                 for (let position = 0; position < selectedIndices.length; position++) {
-                  if (performance.now() - extractionBudgetStartedAt >= (isMobileDevice() ? 90 : 120)) {
+                  const extractionBudgetLimitMs = selectedIndices.length <= 1
+                    ? (isMobileDevice() ? 450 : 700)
+                    : (isMobileDevice() ? 220 : 320);
+                  if (
+                    selectedResults.length > 0 &&
+                    performance.now() - extractionBudgetStartedAt >= extractionBudgetLimitMs
+                  ) {
                     descriptorRotationCursorRef.current = selectedIndices[position]!;
                     budgetRotationPendingRef.current = true;
                     for (let skippedPosition = position; skippedPosition < selectedIndices.length; skippedPosition++) {
@@ -1179,6 +1350,13 @@ export function useFaceRecognition(
                   });
                   if (track && result.status === 'descriptor' && result.retryStepSucceeded) {
                     lastSuccessfulCropStepByTrack.set(track.id, result.retryStepSucceeded);
+                    preferredStepConsecutiveFailures.set(track.id, 0);
+                  } else if (track) {
+                    const rememberedStep = lastSuccessfulCropStepByTrack.get(track.id);
+                    if (rememberedStep && result.status !== 'descriptor') {
+                      const prev = preferredStepConsecutiveFailures.get(track.id) ?? 0;
+                      preferredStepConsecutiveFailures.set(track.id, prev + 1);
+                    }
                   }
                 });
               }
@@ -1285,6 +1463,26 @@ export function useFaceRecognition(
             }
 
             const attempts = regionResults;
+            scanFaceCount = attempts.length;
+            if (faceLivenessShadowObserver && attempts.length > 0) {
+              padShadowScansWithFaces++;
+              for (const attempt of attempts) {
+                if (attempt.status === 'descriptor') padShadowDescriptorOutcomes.descriptor++;
+                else if (attempt.status === 'failed') padShadowDescriptorOutcomes.failed++;
+                else if (attempt.status === 'quality_rejected') padShadowDescriptorOutcomes.quality_rejected++;
+                else if (attempt.status === 'skipped') padShadowDescriptorOutcomes.skipped++;
+                attempt.retryAttempts?.forEach(retryAttempt => {
+                  padShadowCropAttemptCount++;
+                  if (retryAttempt.failureReason) {
+                    padShadowCropFailureCounts[retryAttempt.failureReason] =
+                      (padShadowCropFailureCounts[retryAttempt.failureReason] ?? 0) + 1;
+                  } else if (attempt.status === 'descriptor') {
+                    padShadowCropSuccessByStep[retryAttempt.step] =
+                      (padShadowCropSuccessByStep[retryAttempt.step] ?? 0) + 1;
+                  }
+                });
+              }
+            }
             const matchingStartedAt = performance.now();
             const frameWidth = frameSource instanceof HTMLVideoElement
             ? video.videoWidth || 640
@@ -1406,6 +1604,28 @@ export function useFaceRecognition(
                 distances.push(bestDistance);
                 if (distances.length > 200) distances.shift();
                 diagnosticTrackDistances.set(track.id, distances);
+              }
+
+              // ── Unknown-face capture (Phase A) ────────────────────────────
+              const isUnknownDescriptor =
+                attempt.status === 'descriptor' && !decision?.result.accepted;
+              if (isUnknownDescriptor) {
+                const nearestStudent = studentsRef.current.find(
+                  (s: any) => s.id === decision?.diagnostic?.bestStudentId
+                );
+                unknownCapture.recordUnknownTrack({
+                  trackId: track.id,
+                  descriptor: attempt.detection.descriptor,
+                  cropCanvas: quality.crop,
+                  quality: {
+                    faceSizePx: quality.faceSizePx,
+                    score: quality.score,
+                  },
+                  timestamp,
+                  nearestStudentId: decision?.diagnostic?.bestStudentId ?? null,
+                  bestDistance: bestDistance ?? null,
+                  nearestStudentName: nearestStudent?.name ?? null,
+                });
               }
 
               const sameConfirmedStudent = Boolean(
@@ -1546,7 +1766,7 @@ export function useFaceRecognition(
                   detectorPassesForSuccessfulExtractionsInWindow +=
                     attempt.retryAttempts?.filter(retryAttempt => retryAttempt.detector).length ?? 0;
                 }
-                if ((FACE_CROP_PADDING_COMPARISON_ENABLED || motionEnabled) &&
+                if (FACE_CROP_PADDING_COMPARISON_ENABLED &&
                   FACE_ATTEMPT_LOGS_ENABLED && attempt.status === 'descriptor') {
                   if (!paddingComparisonAtByTrack.has(track.id)) {
                     paddingComparisonAtByTrack.set(track.id, timestamp);
@@ -1653,7 +1873,7 @@ export function useFaceRecognition(
               faceTracksRef.current.forEach((track, trackIndex) => {
                 if (usedTracks.has(trackIndex)) return;
                 track.missedFrames++;
-                if (track.missedFrames > 1) return;
+                if (track.missedFrames > 2) return;
                 nextTracks.push(track);
               });
             }
@@ -1683,6 +1903,8 @@ export function useFaceRecognition(
             }
             faceTracksRef.current = nextTracks;
             scanTimings.trackingMs += performance.now() - trackingStartedAt;
+            // Shadow telemetry is sampled earlier (after provisional tracking, before extraction)
+            // to keep per-scan timestamps closer and reduce sample_gap_exceeded from long scans.
             if (FACE_DIAGNOSTICS_ENABLED) {
               const activeTrackIds = new Set(nextTracks.map(track => track.id));
               for (const trackId of diagnosticTrackDistances.keys()) {
@@ -1878,6 +2100,9 @@ export function useFaceRecognition(
             scanTimings.consoleLoggingMs = scanConsoleLoggingMs;
             scanTimingSamples.push(scanTimings);
             scansInPerformanceWindow++;
+            facesInPerformanceWindow += scanFaceCount;
+            facesInDiagnosticsWindow += scanFaceCount;
+            livenessShadowPerformanceSamples.push(scanTimings.livenessShadowMs);
             const completedScanDuration = performance.now() -
               (FACE_MOTION_OPTIMIZATIONS_ENABLED && scanSnapshotStartedAt !== null
                 ? scanSnapshotStartedAt
@@ -1886,15 +2111,27 @@ export function useFaceRecognition(
             if (FACE_MOTION_OPTIMIZATIONS_ENABLED) motionScanDurations.push(completedScanDuration);
             const performanceWindowMs = performance.now() - performanceWindowStartedAt;
             if (FACE_DIAGNOSTICS_ENABLED && performanceWindowMs >= 5000) {
+              const livenessDurationStats = getMedianAndP90(livenessShadowPerformanceSamples);
               console.info('[FaceRecognition] Performance window', {
+                livenessMode: FACE_LIVENESS_MODE,
+                decoupledBoxes: FACE_DECOUPLED_BOXES_ENABLED,
+                scans: scansInPerformanceWindow,
+                faces: facesInPerformanceWindow,
                 averageScanMs: Number((scanDurationInPerformanceWindow / scansInPerformanceWindow).toFixed(1)),
+                livenessShadowAverageMs: Number((
+                  livenessShadowPerformanceSamples.reduce((sum, duration) => sum + duration, 0) /
+                  livenessShadowPerformanceSamples.length
+                ).toFixed(2)),
+                livenessShadowP90Ms: livenessDurationStats.p90,
                 scansPerSecond: Number((scansInPerformanceWindow * 1000 / performanceWindowMs).toFixed(2)),
                 recognitionUpdatesPerSecond: Number((updatesInPerformanceWindow * 1000 / performanceWindowMs).toFixed(2)),
               });
               performanceWindowStartedAt = performance.now();
               scansInPerformanceWindow = 0;
+              facesInPerformanceWindow = 0;
               updatesInPerformanceWindow = 0;
               scanDurationInPerformanceWindow = 0;
+              livenessShadowPerformanceSamples.length = 0;
             }
             const recognitionDiagnosticWindowMs = performance.now() - recognitionDiagnosticWindowStartedAt;
             if (
@@ -1902,7 +2139,81 @@ export function useFaceRecognition(
               recognitionDiagnosticWindowMs >= 10_000
             ) {
               const summaryLoggingStartedAt = performance.now();
+              const livenessMotionStats = getMedianAndP90(faceLivenessShadowMotionSamples);
+              const livenessDurationSamples = scanTimingSamples.map(sample => sample.livenessShadowMs ?? 0);
+              const livenessDurationStats = getMedianAndP90(livenessDurationSamples);
+              const livenessSkippedReason = FACE_LIVENESS_MODE !== 'shadow'
+                ? 'liveness mode is off'
+                : scanTimingSamples.length === 0
+                  ? 'no completed scans in this window'
+                  : faceLivenessShadowTrackObservations === 0
+                    ? facesInDiagnosticsWindow === 0
+                      ? 'no faces detected in this window'
+                      : 'detected faces had no associated recognition track'
+                    : null;
+              const livenessObserverStatus = livenessSkippedReason
+                ? 'skipped'
+                : faceLivenessShadowKeypointSamples > 0
+                  ? 'active'
+                  : 'unavailable';
+              const livenessObserverUnavailableReason = livenessObserverStatus === 'unavailable'
+                ? Object.keys(faceLivenessShadowDiscarded).length
+                  ? 'all supplied keypoint samples were invalid; see samplesDiscarded'
+                  : 'no valid keypoint samples were collected'
+                : null;
               console.groupCollapsed('[FaceRecognition] Recognition diagnostics (10-second window)');
+              console.info('[FaceRecognition] Diagnostics mode', {
+                livenessMode: FACE_LIVENESS_MODE,
+                decoupledBoxes: FACE_DECOUPLED_BOXES_ENABLED,
+                scanLockRejections: scanLockRejections,
+                scanPreconditionSkips,
+              });
+              const schedulingStats = getMedianAndP90(
+                scanScheduleWaitSamples
+              );
+              const lockWaitStats = getMedianAndP90(
+                scanLockWaitSamples
+              );
+              const snapshotCropStats = getMedianAndP90(snapshotToCropSamples);
+              const detectionCropStats = getMedianAndP90(detectionToCropSamples);
+              console.info('[FaceRecognition] Scan scheduling and snapshot timing (10-second window)', {
+                scheduledScanSamples: scanScheduleWaitSamples.length,
+                scheduleWaitAverageMs: scanScheduleWaitSamples.length
+                  ? Number((
+                    scanScheduleWaitSamples.reduce((sum, value) => sum + value, 0) /
+                    scanScheduleWaitSamples.length
+                  ).toFixed(1))
+                  : null,
+                scheduleWaitP90Ms: schedulingStats.p90,
+                lockReacquisitionSamples: scanLockWaitSamples.length,
+                lockReacquisitionAverageMs: scanLockWaitSamples.length
+                  ? Number((scanLockWaitSamples.reduce((sum, value) => sum + value, 0) / scanLockWaitSamples.length).toFixed(1))
+                  : null,
+                lockReacquisitionP90Ms: lockWaitStats.p90,
+                detectionResultToScanStartMs: scanTimingSamples.length
+                  ? Number((
+                    scanTimingSamples.reduce((sum, sample) => sum + (sample.detectionResultToScanStartMs ?? 0), 0) /
+                    scanTimingSamples.length
+                  ).toFixed(1))
+                  : null,
+                snapshotToCropSamples: snapshotToCropSamples.length,
+                snapshotToCropAverageMs: snapshotToCropSamples.length
+                  ? Number((snapshotToCropSamples.reduce((sum, value) => sum + value, 0) / snapshotToCropSamples.length).toFixed(1))
+                  : null,
+                snapshotToCropP90Ms: snapshotCropStats.p90,
+                detectionToCropSamples: detectionToCropSamples.length,
+                detectionToCropAverageMs: detectionToCropSamples.length
+                  ? Number((detectionToCropSamples.reduce((sum, value) => sum + value, 0) / detectionToCropSamples.length).toFixed(1))
+                  : null,
+                detectionToCropP90Ms: detectionCropStats.p90,
+                cropSource: FACE_MOTION_OPTIMIZATIONS_ENABLED ? 'detection snapshot when available' : 'live video',
+              });
+              scanLockRejections = 0;
+              scanPreconditionSkips = 0;
+              scanScheduleWaitSamples.length = 0;
+              scanLockWaitSamples.length = 0;
+              snapshotToCropSamples.length = 0;
+              detectionToCropSamples.length = 0;
               if (FACE_MOTION_OPTIMIZATIONS_ENABLED) {
                 console.info('[FaceRecognition] Motion scan metrics (10-second window)', {
                   averageScanMs: motionScanDurations.length
@@ -1913,6 +2224,14 @@ export function useFaceRecognition(
                 });
                 motionScanDurations.length = 0;
               }
+              const confirmationTimeStats = getMedianAndP95(
+                confirmedTrackReports.map(report => report.timeToConfirmMs)
+              );
+              console.info('[FaceRecognition] Time to recognition (10-second window)', {
+                samples: confirmedTrackReports.length,
+                p50Ms: confirmationTimeStats.median,
+                p95Ms: confirmationTimeStats.p95,
+              });
               console.table(Object.entries(recognitionDiagnosticOutcomes).map(([outcome, count]) => ({
                 outcome,
                 count,
@@ -1930,9 +2249,14 @@ export function useFaceRecognition(
               }));
               console.table(confirmedTrackReports);
               console.table([
+                'scheduleWaitMs',
+                'detectionResultToScanStartMs',
                 'snapshotMs',
                 'scrfdMs',
                 'qualityMs',
+                'livenessShadowMs',
+                'snapshotToCropMs',
+                'detectionToCropMs',
                 'initialMs',
                 'larger_padding_40Ms',
                 'lower_scoreMs',
@@ -1942,20 +2266,25 @@ export function useFaceRecognition(
                 'stateUpdatesMs',
                 'consoleLoggingMs',
                 'scanMs',
-              ].map(stage => ({
-                stage,
-                averageMs: scanTimingSamples.length
-                  ? Number((
-                      scanTimingSamples.reduce((sum, sample) => sum + (sample[stage] ?? 0), 0) /
-                      scanTimingSamples.length
-                    ).toFixed(1))
-                  : 0,
-                scans: scanTimingSamples.length,
-                note: stage === 'consoleLoggingMs'
-                  ? `Previous summary output took ${previousSummaryLoggingMs.toFixed(1)}ms`
-                  : undefined,
-              })));
+              ].map(stage => {
+                const durations = scanTimingSamples.map(sample => sample[stage] ?? 0);
+                const durationStats = getMedianAndP95(durations);
+                return {
+                  stage,
+                  averageMs: durations.length
+                    ? Number((durations.reduce((sum, duration) => sum + duration, 0) / durations.length).toFixed(1))
+                    : 0,
+                  p50Ms: durationStats.median,
+                  p95Ms: durationStats.p95,
+                  scans: durations.length,
+                  note: stage === 'consoleLoggingMs'
+                    ? `Previous summary output took ${previousSummaryLoggingMs.toFixed(1)}ms`
+                    : undefined,
+                };
+              }));
+              const completedScansInWindow = scanTimingSamples.length;
               scanTimingSamples.length = 0;
+              confirmedTrackReports.length = 0;
               if (FACE_CROP_RETRY_DIAGNOSTICS_ENABLED || FACE_MOTION_OPTIMIZATIONS_ENABLED) {
                 console.table(Array.from(cropRetryAttemptsByStep, ([step, attempts]) => ({
                   step,
@@ -1983,8 +2312,148 @@ export function useFaceRecognition(
                 }
                 successfulExtractionsInWindow = 0;
                 detectorPassesForSuccessfulExtractionsInWindow = 0;
+                if (FACE_CROP_SSD_FIRST_ENABLED && lastSuccessfulCropExtractionRef.current) {
+                  const extraction = lastSuccessfulCropExtractionRef.current;
+                  const storedDescriptors = galleryRef.current.flatMap(entry => entry.descriptors).filter(
+                    (d): d is Float32Array => d instanceof Float32Array
+                  );
+                  const comparisonStartedAt = performance.now();
+                  void compareCropDescriptorChains(
+                    extraction.region,
+                    extraction.input,
+                    extraction.crop,
+                    extraction.cropX,
+                    extraction.cropY,
+                    storedDescriptors
+                  ).then(comparison => {
+                    logScanConsole(() => console.info('[FaceRecognition] SSD-first compatibility (10-second window)', JSON.stringify({
+                      mode: 'ssd_first_compatibility',
+                      ssdFirstEnabled: FACE_CROP_SSD_FIRST_ENABLED,
+                      oldChainDescriptorAvailable: Boolean(comparison.oldChainDescriptor),
+                      ssdFirstDescriptorAvailable: Boolean(comparison.ssdFirstDescriptor),
+                      distanceBetween: comparison.distanceBetween !== null ? Number(comparison.distanceBetween.toFixed(4)) : null,
+                      minDistanceOldToStored: comparison.minDistanceOldToStored !== null ? Number(comparison.minDistanceOldToStored.toFixed(4)) : null,
+                      minDistanceSsdToStored: comparison.minDistanceSsdToStored !== null ? Number(comparison.minDistanceSsdToStored.toFixed(4)) : null,
+                      stop: comparison.stop,
+                      comparisonMs: Number((performance.now() - comparisonStartedAt).toFixed(1)),
+                      gallerySize: storedDescriptors.length,
+                    })));
+                    if (comparison.stop) {
+                      logScanConsole(() => console.warn('[FaceRecognition] SSD-first compatibility stop: descriptor distance between old chain and ssd-first exceeded 0.15; do not make ssd-first the default without live review.', {
+                        distanceBetween: comparison.distanceBetween,
+                      }));
+                    }
+                  }).catch(error => {
+                    if (FACE_ATTEMPT_LOGS_ENABLED) {
+                      logScanConsole(() => console.warn('[FaceRecognition] SSD-first compatibility check failed:', error));
+                    }
+                  });
+                  lastSuccessfulCropExtractionRef.current = null;
+                }
               }
               console.groupEnd();
+              const livenessTelemetry = {
+                mode: FACE_LIVENESS_MODE,
+                scans: completedScansInWindow,
+                faces: facesInDiagnosticsWindow,
+                tracksObserved: faceLivenessShadowTrackIds.size,
+                trackObservations: faceLivenessShadowTrackObservations,
+                keypointSamplesCollected: faceLivenessShadowKeypointSamples,
+                motionSamples: faceLivenessShadowMotionSamples.length,
+                samplesDiscarded: { ...faceLivenessShadowDiscarded },
+                observerSkippedFaces: { missing_track: faceLivenessShadowSkippedMissingTrack },
+                baselineReasons: { ...faceLivenessShadowBaselines },
+                observerStatus: livenessObserverStatus,
+                observerUnavailableReason: livenessObserverUnavailableReason,
+                skipReason: livenessSkippedReason,
+                livenessShadowAverageMs: livenessDurationSamples.length
+                  ? Number((livenessDurationSamples.reduce((sum, duration) => sum + duration, 0) / livenessDurationSamples.length).toFixed(2))
+                  : null,
+                livenessShadowP90Ms: livenessDurationStats.p90,
+                normalizedMotionAverage: faceLivenessShadowMotionSamples.length
+                  ? Number((faceLivenessShadowMotionSamples.reduce((sum, value) => sum + value, 0) / faceLivenessShadowMotionSamples.length).toFixed(5))
+                  : null,
+                normalizedMotionP90: livenessMotionStats.p90,
+              };
+              console.info('[FaceLiveness] Shadow telemetry (not PAD)', livenessTelemetry);
+              console.info('[FaceLiveness] Shadow telemetry (compact)', JSON.stringify(livenessTelemetry));
+              if (FACE_LIVENESS_MODE === 'shadow') {
+                const descriptorTotal = padShadowDescriptorOutcomes.descriptor +
+                  padShadowDescriptorOutcomes.failed +
+                  padShadowDescriptorOutcomes.quality_rejected +
+                  padShadowDescriptorOutcomes.skipped;
+                const baselineTotal = Object.values(livenessTelemetry.baselineReasons).reduce((sum, value) => sum + value, 0);
+                const discardTotal = Object.values(livenessTelemetry.samplesDiscarded).reduce((sum, value) => sum + value, 0);
+                const motionComparable = livenessTelemetry.motionSamples;
+                const continuityStable = baselineTotal === 0 && discardTotal === 0 && livenessTelemetry.observerSkippedFaces.missing_track === 0;
+                const descriptorSuccessRate = descriptorTotal > 0
+                  ? Number((padShadowDescriptorOutcomes.descriptor / descriptorTotal).toFixed(3))
+                  : null;
+                const motionCoverage = livenessTelemetry.keypointSamplesCollected > 0
+                  ? Number((motionComparable / livenessTelemetry.keypointSamplesCollected).toFixed(3))
+                  : null;
+                let observationQuality: 'insufficient' | 'unstable' | 'baseline_ok' | 'strong_baseline' = 'insufficient';
+                if (livenessTelemetry.scans > 0 && livenessTelemetry.keypointSamplesCollected >= 3) {
+                  if (continuityStable && motionComparable >= 3 && (descriptorSuccessRate ?? 0) >= 0.25) {
+                    observationQuality = 'strong_baseline';
+                  } else if (motionComparable >= 1 || (descriptorSuccessRate ?? 0) > 0) {
+                    observationQuality = 'baseline_ok';
+                  } else {
+                    observationQuality = 'unstable';
+                  }
+                } else if (livenessTelemetry.scans > 0) {
+                  observationQuality = 'unstable';
+                }
+                const padShadowTelemetry = {
+                  mode: 'shadow',
+                  pad: 'not_evaluated',
+                  enforcement: 'none',
+                  note: 'observational signals only; not liveness/spoof verdict and not used for matching or attendance',
+                  scans: livenessTelemetry.scans,
+                  faces: livenessTelemetry.faces,
+                  scansWithFaces: padShadowScansWithFaces,
+                  trackContinuity: {
+                    tracksObserved: livenessTelemetry.tracksObserved,
+                    trackObservations: livenessTelemetry.trackObservations,
+                    keypointSamplesCollected: livenessTelemetry.keypointSamplesCollected,
+                    motionSamples: motionComparable,
+                    baselineReasons: { ...livenessTelemetry.baselineReasons },
+                    samplesDiscarded: { ...livenessTelemetry.samplesDiscarded },
+                    observerSkippedFaces: { ...livenessTelemetry.observerSkippedFaces },
+                    continuityStable,
+                  },
+                  motion: {
+                    normalizedMotionAverage: livenessTelemetry.normalizedMotionAverage,
+                    normalizedMotionP90: livenessTelemetry.normalizedMotionP90,
+                    motionCoverage,
+                  },
+                  descriptorOutcomes: { ...padShadowDescriptorOutcomes, successRate: descriptorSuccessRate },
+                  cropTelemetry: {
+                    attempts: padShadowCropAttemptCount,
+                    failureCounts: { ...padShadowCropFailureCounts },
+                    successByStep: { ...padShadowCropSuccessByStep },
+                  },
+                  observationQuality,
+                };
+                console.info('[FaceLiveness][PAD-shadow] (not verdict, no enforcement)', padShadowTelemetry);
+                console.info('[FaceLiveness][PAD-shadow] (compact)', JSON.stringify(padShadowTelemetry));
+              }
+              faceLivenessShadowMotionSamples.length = 0;
+              for (const reason of Object.keys(faceLivenessShadowDiscarded)) delete faceLivenessShadowDiscarded[reason];
+              for (const reason of Object.keys(faceLivenessShadowBaselines)) delete faceLivenessShadowBaselines[reason];
+              faceLivenessShadowTrackIds.clear();
+              faceLivenessShadowTrackObservations = 0;
+              faceLivenessShadowKeypointSamples = 0;
+              faceLivenessShadowSkippedMissingTrack = 0;
+              facesInDiagnosticsWindow = 0;
+              padShadowDescriptorOutcomes.descriptor = 0;
+              padShadowDescriptorOutcomes.failed = 0;
+              padShadowDescriptorOutcomes.quality_rejected = 0;
+              padShadowDescriptorOutcomes.skipped = 0;
+              for (const key of Object.keys(padShadowCropFailureCounts)) delete padShadowCropFailureCounts[key];
+              for (const key of Object.keys(padShadowCropSuccessByStep)) delete padShadowCropSuccessByStep[key];
+              padShadowCropAttemptCount = 0;
+              padShadowScansWithFaces = 0;
               previousSummaryLoggingMs = performance.now() - summaryLoggingStartedAt;
               for (const outcome of Object.keys(recognitionDiagnosticOutcomes)) {
                 delete recognitionDiagnosticOutcomes[outcome];

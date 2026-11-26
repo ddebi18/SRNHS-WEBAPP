@@ -10,9 +10,16 @@ vi.mock('@/lib/supabase', () => ({
   isSupabaseConfigured: true,
   supabase: {
     from: () => ({
-      insert: async (payload: Record<string, unknown>) => {
+      insert: (payload: Record<string, unknown>) => {
         mockSupabaseState.insertPayload = payload;
-        return { error: mockSupabaseState.insertError };
+        return {
+          select: () => ({
+            single: async () => ({
+              data: [{ id: 'mock-insert-id' }],
+              error: mockSupabaseState.insertError,
+            }),
+          }),
+        };
       },
       select: () => ({
         order: async () => ({ data: [], error: mockSupabaseState.queryError }),

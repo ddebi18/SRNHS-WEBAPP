@@ -1,23 +1,30 @@
 import React, { useEffect, useState } from 'react';
 import { RecognitionEvent } from '@/types/domain.types';
+import { Student as FaceRegistrationStudent } from '@/features/faceRegistration/types';
+import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { supabaseRecognitionAdapter } from '../services/SupabaseRecognitionAdapter';
 import { DataTable, Column } from '@/components/ui/DataTable';
 import { SourceBadge } from '@/components/ui/StatusBadge';
 import { ManualEntryModal } from './ManualEntryModal';
 import { LiveCameraFeedCard } from './LiveCameraFeedCard';
 import { Modal } from '@/components/ui/Modal';
-import { Plus, RefreshCw, User, ShieldAlert, AlertCircle, Eye, ShieldCheck, Clock } from 'lucide-react';
+import { SearchableSelect } from '@/components/ui/SearchableSelect';
+import { Plus, RefreshCw, User, ShieldAlert, AlertCircle, Eye, ShieldCheck, Clock, UserPlus, Trash2, X } from 'lucide-react';
 import { useRole } from '@/hooks/useRole';
 import { ForbiddenState } from '@/components/ui/StateViews';
 import { cn } from '@/lib/utils';
 import { RecognitionResultBanner } from './RecognitionResultBanner';
+import { unknownFaceCapture } from '../lib/unknownFaceCapture';
+import { getStoredStudents, saveStoredStudents } from '@/features/faceRegistration/api';
+import { ensureFaceNetModels } from '../lib/faceNetEngine';
 
 export const LiveGateLog: React.FC = () => {
-  const { isAdmin } = useRole();
+  const { isAdmin, isTeacher } = useRole();
   const [events, setEvents] = useState<RecognitionEvent[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [selectedSecurityEvent, setSelectedSecurityEvent] = useState<RecognitionEvent | null>(null);
+  const [unknownTabActive, setUnknownTabActive] = useState(false);
 
   const loadEvents = async () => {
     setIsLoading(true);
@@ -28,14 +35,15 @@ export const LiveGateLog: React.FC = () => {
 
   useEffect(() => {
     loadEvents();
+    void unknownFaceCapture.init();
     const unsubscribe = supabaseRecognitionAdapter.subscribeToEvents(_newEvent => {
       supabaseRecognitionAdapter.getEvents().then(setEvents);
     });
     return () => unsubscribe();
   }, []);
 
-  if (!isAdmin) {
-    return <ForbiddenState message="School-wide turnstile gate entry/exit logs are restricted to School Administrators only." />;
+  if (!isAdmin && !isTeacher) {
+    return <ForbiddenState message="Gate attendance logs are restricted to School Administrators and Teachers." />;
   }
 
   // Summary counts
@@ -242,65 +250,94 @@ export const LiveGateLog: React.FC = () => {
             <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
             Live
           </div>
-          <button
-            onClick={loadEvents}
-            className="p-2 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-sm"
-            title="Refresh logs"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => setManualModalOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-primary text-white text-xs font-semibold hover:bg-primary-light transition-colors shadow-sm"
-          >
-            <Plus className="w-4 h-4" />
-            Manual Entry
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                onClick={loadEvents}
+                className="p-2 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors shadow-sm"
+                title="Refresh logs"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => setManualModalOpen(true)}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-primary text-white text-xs font-semibold hover:bg-primary-light transition-colors shadow-sm"
+              >
+                <Plus className="w-4 h-4" />
+                Manual Entry
+              </button>
+            </>
+          )}
         </div>
       </div>
 
       {/* Immediate Recognition Realtime Result Card */}
-      <RecognitionResultBanner />
+      {isAdmin && <RecognitionResultBanner />}
 
       {/* Summary chips */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-px bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-        {[
-          { label: 'Total Scans', value: events.length, dot: 'bg-green-500' },
-          { label: 'Gate Entries', value: entries, dot: 'bg-emerald-500' },
-          { label: 'Gate Exits', value: exits, dot: 'bg-amber-500' },
-          { label: 'Security Alerts', value: securityAlerts, dot: 'bg-rose-500' },
-        ].map(chip => (
-          <div
-            key={chip.label}
-            className="px-3.5 py-3 flex items-center gap-2.5 bg-white dark:bg-slate-900"
-          >
-            <span className="text-base font-bold text-slate-900 dark:text-slate-100">{chip.value}</span>
-            <span className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
-              <span className={cn('w-2 h-2 rounded-full', chip.dot)} />
-              {chip.label}
-            </span>
-          </div>
-        ))}
-      </div>
+      {isAdmin && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-px bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          {[
+            { label: 'Total Scans', value: events.length, dot: 'bg-green-500' },
+            { label: 'Gate Entries', value: entries, dot: 'bg-emerald-500' },
+            { label: 'Gate Exits', value: exits, dot: 'bg-amber-500' },
+            { label: 'Security Alerts', value: securityAlerts, dot: 'bg-rose-500' },
+          ].map(chip => (
+            <div
+              key={chip.label}
+              className="px-3.5 py-3 flex items-center gap-2.5 bg-white dark:bg-slate-900"
+            >
+              <span className="text-base font-bold text-slate-900 dark:text-slate-100">{chip.value}</span>
+              <span className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                <span className={cn('w-2 h-2 rounded-full', chip.dot)} />
+                {chip.label}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Live Turnstile Camera Feed Viewfinder Card (Admin only) */}
       {isAdmin && <LiveCameraFeedCard />}
 
       {/* Table */}
-      <DataTable
-        data={events}
-        columns={columns}
-        keyExtractor={evt => evt.id}
-        isLoading={isLoading}
-        emptyTitle="No gate scans logged today"
-        emptyDescription="Turnstile camera scans will stream in automatically as students pass through the gate."
-        searchPlaceholder="Search by student name, LRN, or status…"
-        searchFilter={(evt, q) =>
-          (evt.student_name || '').toLowerCase().includes(q.toLowerCase()) ||
-          (evt.student_lrn || '').includes(q) ||
-          (evt.status || '').toLowerCase().includes(q.toLowerCase())
-        }
-      />
+      {isAdmin && (
+        <DataTable
+          data={events}
+          columns={columns}
+          keyExtractor={evt => evt.id}
+          isLoading={isLoading}
+          emptyTitle="No gate scans logged today"
+          emptyDescription="Turnstile camera scans will stream in automatically as students pass through the gate."
+          searchPlaceholder="Search by student name, LRN, or status…"
+          searchFilter={(evt, q) =>
+            (evt.student_name || '').toLowerCase().includes(q.toLowerCase()) ||
+            (evt.student_lrn || '').includes(q) ||
+            (evt.status || '').toLowerCase().includes(q.toLowerCase())
+          }
+        />
+      )}
+
+      {/* Unknown Faces Section */}
+      <div className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+        <div className="flex items-center justify-between px-4 py-3 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-rose-500" />
+            <h3 className="font-semibold text-slate-900 dark:text-slate-100">Unknown Faces</h3>
+          </div>
+          <button
+            onClick={() => setUnknownTabActive(!unknownTabActive)}
+            className="text-xs font-medium text-primary hover:text-primary-dark dark:hover:text-emerald-400"
+          >
+            {unknownTabActive ? 'Hide' : 'Show'} Unknown Faces
+          </button>
+        </div>
+        {unknownTabActive && (
+          <div className="p-4">
+            <UnknownFacesList events={events} />
+          </div>
+        )}
+      </div>
 
       <ManualEntryModal
         isOpen={manualModalOpen}
@@ -447,3 +484,322 @@ export const LiveGateLog: React.FC = () => {
     </div>
   );
 };
+
+interface UnknownFacesListProps {
+  events: RecognitionEvent[];
+}
+
+function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
+  const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set());
+  const [deletedIds, setDeletedIds] = useState<Set<string>>(new Set());
+  const [addToStudentModalOpen, setAddToStudentModalOpen] = useState(false);
+  const [selectedEvent, setSelectedEvent] = useState<RecognitionEvent | null>(null);
+  const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [isAdding, setIsAdding] = useState(false);
+  const [students, setStudents] = useState<FaceRegistrationStudent[]>([]);
+  const [selectedPhotoUrl, setSelectedPhotoUrl] = useState<string | null>(null);
+  const [selectedStudentName, setSelectedStudentName] = useState('');
+  const [selectedStudentLRN, setSelectedStudentLRN] = useState('');
+
+  const unknownEvents = events.filter(
+    e => e.status === 'unidentified' || e.status === 'ambiguous'
+  ).filter(e => !deletedIds.has(e.id));
+
+  useEffect(() => {
+    setStudents(getStoredStudents());
+  }, []);
+
+  useEffect(() => {
+    // Sync dismissedIds from persisted entries (survives reload).
+    const dismissed = new Set<string>();
+    for (const entry of unknownFaceCapture.getEntries()) {
+      if (entry.status === 'dismissed' && entry.eventId) {
+        dismissed.add(entry.eventId);
+      }
+    }
+    setDismissedIds(dismissed);
+  }, []);
+
+  const handleAddToStudent = (evt: RecognitionEvent) => {
+    setSelectedEvent(evt);
+    setSelectedStudentId(null);
+    setSelectedPhotoUrl(null);
+    setSelectedStudentName('');
+    setSelectedStudentLRN('');
+    setError(null);
+    setAddToStudentModalOpen(true);
+  };
+
+  const handleDismiss = (evtId: string) => {
+    const entry = unknownFaceCapture.getEntryByEventId(evtId);
+    const entryId = entry?.id ?? evtId;
+    setDismissedIds(prev => {
+      const next = new Set(prev);
+      next.add(evtId);
+      return next;
+    });
+    unknownFaceCapture.dismissEntry(entryId);
+  };
+
+  const handleDelete = (evtId: string) => {
+    const entry = unknownFaceCapture.getEntryByEventId(evtId);
+    const entryId = entry?.id ?? evtId;
+    setDeletedIds(prev => {
+      const next = new Set(prev);
+      next.add(evtId);
+      return next;
+    });
+    unknownFaceCapture.deleteEntry(entryId);
+  };
+
+  const handleConfirmAddToStudent = async () => {
+    if (!selectedEvent || !selectedStudentId) return;
+    setIsAdding(true);
+    setError(null);
+    try {
+      const entry = unknownFaceCapture.getEntryByEventId(selectedEvent.id);
+      if (!entry?.descriptor) {
+        throw new Error('No descriptor available for this face capture.');
+      }
+      await ensureFaceNetModels();
+
+      const studentIdx = students.findIndex(s => s.id === selectedStudentId);
+      if (studentIdx === -1) {
+        throw new Error('Student not found.');
+      }
+      const student = students[studentIdx];
+      if (!student) {
+        throw new Error('Student not found.');
+      }
+      const existingDescriptors = student.faceDescriptors || [];
+      const newDescriptors = [...existingDescriptors, entry.descriptor];
+
+      // Save locally
+      const updatedStudents = [...students];
+      updatedStudents[studentIdx] = {
+        ...student,
+        faceDescriptors: newDescriptors,
+        faceDescriptorVersion: 1,
+      };
+      saveStoredStudents(updatedStudents);
+      setStudents(updatedStudents);
+
+      // Save to Supabase
+      if (isSupabaseConfigured && supabase) {
+        await supabase
+          .from('students')
+          .update({ face_descriptors: newDescriptors, face_descriptor_version: 1 })
+          .eq('id', selectedStudentId);
+      }
+
+      setAddToStudentModalOpen(false);
+      setSelectedEvent(null);
+      setSelectedStudentId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add descriptor to student.');
+    } finally {
+      setIsAdding(false);
+    }
+  };
+
+  const visibleEvents = unknownEvents.filter(e => {
+    const entry = unknownFaceCapture.getEntryByEventId(e.id);
+    return !dismissedIds.has(e.id) && entry?.status !== 'dismissed';
+  });
+
+  const unknownEntry = selectedEvent
+    ? unknownFaceCapture.getEntryByEventId(selectedEvent.id)
+    : undefined;
+  const unknownCropUrl = unknownEntry ? unknownFaceCapture.getCropUrl(unknownEntry) : null;
+
+  if (visibleEvents.length === 0) {
+    return (
+      <div className="p-4 text-center text-slate-500 dark:text-slate-400 text-sm">
+        No unknown faces captured yet.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {visibleEvents.map(evt => {
+        const entry = unknownFaceCapture.getEntryByEventId(evt.id);
+        const dist = entry?.bestDistance;
+        const isPossibleMatch = dist != null && dist > 0.43 && dist <= 0.55;
+        const label = isPossibleMatch
+          ? `Possible match: ${entry?.nearestStudentName ?? 'Unknown'}`
+          : entry?.nearestStudentName
+            ? `Nearest: ${entry?.nearestStudentName}`
+            : 'Unidentified';
+        return (
+          <div key={evt.id} className="flex items-center gap-3 p-3 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg">
+            <div className="relative shrink-0">
+              {evt.captured_image_url ? (
+                <img
+                  src={evt.captured_image_url}
+                  alt="Unknown face"
+                  className="w-10 h-10 rounded-lg object-cover border border-slate-300 dark:border-slate-600"
+                />
+              ) : (
+                <div className="w-10 h-10 rounded-lg bg-slate-200 dark:bg-slate-700 flex items-center justify-center">
+                  <ShieldAlert className="w-5 h-5 text-slate-400" />
+                </div>
+              )}
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {evt.student_name}
+                  </div>
+                  <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                    {evt.student_lrn}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    {entry?.seenCount ?? 1}x
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {new Date(evt.captured_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </div>
+                </div>
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                {label} {dist != null ? `· ${(dist * 100).toFixed(1)}%` : ''}
+              </div>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => handleAddToStudent(evt)}
+                disabled={isAdding}
+                className="px-2 py-1 rounded text-xs font-medium text-primary bg-primary/10 hover:bg-primary/20 dark:hover:bg-emerald-500/20 transition-colors disabled:opacity-50"
+                title="Add to existing student"
+              >
+                <UserPlus className="w-3 h-3" />
+              </button>
+              <button
+                onClick={() => handleDismiss(evt.id)}
+                className="px-2 py-1 rounded text-xs font-medium text-amber-600 bg-amber-50 dark:bg-amber-500/10 hover:bg-amber-100 dark:hover:bg-amber-500/30 transition-colors"
+                title="Dismiss"
+              >
+                <X className="w-3 h-3" />
+              </button>
+              <button
+                onClick={() => handleDelete(evt.id)}
+                className="px-2 py-1 rounded text-xs font-medium text-rose-600 bg-rose-50 dark:bg-rose-500/10 hover:bg-rose-100 dark:hover:bg-rose-500/30 transition-colors"
+                title="Delete"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        );
+      })}
+
+      {/* Add to existing student modal */}
+      <Modal
+        isOpen={addToStudentModalOpen}
+        onClose={() => setAddToStudentModalOpen(false)}
+        title="Add Face to Existing Student"
+        subtitle="Append this unknown face's descriptor to a registered student's biometric record."
+        maxWidth="lg"
+      >
+        <div className="space-y-5">
+          {/* Face comparison: unknown capture vs registered student photo */}
+          <div className="grid grid-cols-2 gap-4">
+            <div className="flex flex-col items-center gap-2 p-3 bg-rose-50 dark:bg-rose-950/20 rounded-xl border border-rose-200 dark:border-rose-800/50">
+              <div className="w-24 h-24 rounded-xl overflow-hidden border border-slate-300 dark:border-slate-600">
+                {unknownCropUrl ? (
+                  <img src={unknownCropUrl} alt="Unknown capture" className="w-full h-full object-cover" />
+                ) : (
+                  <div className="flex items-center justify-center">
+                    <ShieldAlert className="w-8 h-8 text-slate-400" />
+                  </div>
+                )}
+              </div>
+              <div className="text-xs font-medium text-rose-700 dark:text-rose-400">Unknown face captured at gate</div>
+              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                {new Date(selectedEvent?.captured_at ?? '').toLocaleString([], {
+                  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+                })}
+              </div>
+            </div>
+            <div className="flex flex-col items-center gap-2 p-3 bg-emerald-50 dark:bg-emerald-950/20 rounded-xl border border-emerald-200 dark:border-emerald-800/50">
+              {selectedStudentId ? (
+                <>
+                  <div className="w-24 h-24 rounded-xl overflow-hidden border border-slate-300 dark:border-slate-600">
+                    {selectedPhotoUrl ? (
+                      <img src={selectedPhotoUrl} alt="Registered student" className="w-full h-full object-cover" />
+                    ) : (
+                      <div className="flex items-center justify-center">
+                        <User className="w-8 h-8 text-slate-400" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                    {selectedStudentName}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {selectedStudentLRN}
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col items-center justify-center h-32">
+                  <UserPlus className="w-8 h-8 text-slate-400" />
+                  <div className="text-xs text-slate-400 mt-2">Select a student below</div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              Select Student
+            </label>
+            <SearchableSelect
+              options={students.map(s => ({
+                value: s.id,
+                label: s.name,
+                description: `${s.studentNumber} · ${s.sectionName ?? 'No section'}`,
+              }))}
+              value={selectedStudentId}
+              onChange={val => {
+                setSelectedStudentId(val);
+                const s = students.find(st => st.id === val);
+                setSelectedPhotoUrl(s?.photoUrl ?? s?.registeredPhotos?.front ?? null);
+                setSelectedStudentName(s?.name ?? '');
+                setSelectedStudentLRN(s?.studentNumber ?? '');
+              }}
+              placeholder="Select a student…"
+              searchPlaceholder="Search by name or LRN…"
+              className="w-full"
+            />
+          </div>
+
+          {error && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              onClick={() => setAddToStudentModalOpen(false)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={handleConfirmAddToStudent}
+              disabled={!selectedStudentId || isAdding}
+              className="px-3 py-1.5 text-xs font-medium text-white bg-primary hover:bg-primary-dark dark:hover:bg-emerald-600 rounded-lg disabled:opacity-50"
+            >
+              {isAdding ? 'Adding…' : 'Add Descriptor'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

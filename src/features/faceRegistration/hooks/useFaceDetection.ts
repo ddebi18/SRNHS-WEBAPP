@@ -61,6 +61,8 @@ export interface UseFaceDetectionReturn {
   detectorError: string | null;
   averageDetectionMs: number;
   refreshFaceDetection: () => Promise<FaceBox | null>;
+  pauseDetection: () => void;
+  resumeDetection: () => void;
   startupTimings: { scrfdLoadMs: number | null; mediaPipeLoadMs: number | null };
 }
 
@@ -103,6 +105,10 @@ export function useFaceDetection(
   const refreshDetectionRef = useRef<() => Promise<FaceBox | null>>(() => Promise.resolve(null));
   const recentDetectionDurationsRef = useRef<number[]>([]);
   const refreshFaceDetection = useCallback(() => refreshDetectionRef.current(), []);
+  const currentAngleRef = useRef<CaptureAngle>(currentAngle);
+  currentAngleRef.current = currentAngle;
+  const detectionPausedRef = useRef(false);
+  const scrfdInitializedRef = useRef(false);
 
   const MAX_MISSED_FRAMES = options?.maxMissedFrames ?? 4;
 
@@ -112,7 +118,15 @@ export function useFaceDetection(
     let mediaPipeLoadingPromise: Promise<FaceDetector | null> | null = null;
     let visibilityHandler: (() => void) | null = null;
     const scrfdTimingSamples: ScrfdStageTimings[] = [];
+    const detectionCycleSamples: Array<{
+      scheduleWaitMs: number;
+      interDetectionGapMs: number | null;
+      detectionRunMs: number;
+      resultToStateCallMs: number | null;
+    }> = [];
     let scrfdTimingWindowStartedAt = performance.now();
+    let scheduledDetectionAt: number | null = null;
+    let previousDetectionCompletedAt: number | null = null;
 
     const shouldPause = () =>
       isMobileFaceOptimizationActive() && document.visibilityState === 'hidden';
@@ -206,7 +220,7 @@ export function useFaceDetection(
 
     const checkFace = async (): Promise<FaceBox | null> => {
       const video = videoRef.current;
-      if (shouldPause() || !video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+      if (shouldPause() || detectionPausedRef.current || !video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
       if (isProcessingRef.current) return currentDetectionPromiseRef.current ?? faceBoxRef.current;
 
       isProcessingRef.current = true;
@@ -400,11 +414,11 @@ export function useFaceDetection(
           setAllFaceBoxes(detectedBoxes);
           setIsCentered(isFaceCentered);
 
-          if (currentAngle === 'front') {
+          if (currentAngleRef.current === 'front') {
             setWarningMessage(isFaceCentered ? null : 'Center face slightly for optimal registration.');
-          } else if (currentAngle === 'left') {
+          } else if (currentAngleRef.current === 'left') {
             setWarningMessage('Slight left tilt recognized. Hold position for capture.');
-          } else if (currentAngle === 'right') {
+          } else if (currentAngleRef.current === 'right') {
             setWarningMessage('Slight right tilt recognized. Hold position for capture.');
           }
           detectionResult = targetBox;
@@ -448,31 +462,41 @@ export function useFaceDetection(
     refreshDetectionRef.current = async () => {
       if (currentDetectionPromiseRef.current) {
         await currentDetectionPromiseRef.current;
+        const recentBox = faceBoxRef.current;
+        if (
+          recentBox?.detectionResultAt &&
+          performance.now() - recentBox.detectionResultAt < Math.max(1200, LIVE_FACE_SCAN_INTERVAL_MS * 2)
+        ) {
+          return recentBox;
+        }
       }
       return checkFace();
     };
 
     const initializeDetectors = async () => {
-      // Step A: Load SCRFD Session
-      const scrfdLoadStartedAt = performance.now();
-      try {
-        console.log('[FaceDetection] Initializing SCRFD ONNX Detector...');
-        const scrfdSession = await getScrfdSession(
-          options?.modelUrl ?? '/models/scrfd/scrfd_2.5g_bnkps.onnx'
-        );
-        if (!cancelled) {
-          scrfdSessionRef.current = scrfdSession;
-          const durationMs = performance.now() - scrfdLoadStartedAt;
-          setStartupTimings(current => ({ ...current, scrfdLoadMs: durationMs }));
-          if (FACE_DIAGNOSTICS_ENABLED) console.info(`[FaceDetection] SCRFD ready in ${durationMs.toFixed(0)}ms.`);
+      // Step A: Load SCRFD Session — keep alive across effect re-runs
+      if (!scrfdInitializedRef.current && !scrfdSessionRef.current) {
+        const scrfdLoadStartedAt = performance.now();
+        try {
+          console.log('[FaceDetection] Initializing SCRFD ONNX Detector...');
+          const scrfdSession = await getScrfdSession(
+            options?.modelUrl ?? '/models/scrfd/scrfd_500m_bnkps.onnx'
+          );
+          if (!cancelled) {
+            scrfdSessionRef.current = scrfdSession;
+            const durationMs = performance.now() - scrfdLoadStartedAt;
+            setStartupTimings(current => ({ ...current, scrfdLoadMs: durationMs }));
+            if (FACE_DIAGNOSTICS_ENABLED) console.info(`[FaceDetection] SCRFD ready in ${durationMs.toFixed(0)}ms.`);
+          }
+        } catch (scrfdError) {
+          setStartupTimings(current => ({
+            ...current,
+            scrfdLoadMs: performance.now() - scrfdLoadStartedAt,
+          }));
+          console.warn('[FaceDetection] SCRFD initialization failed; proceeding to MediaPipe fallback:', scrfdError);
         }
-      } catch (scrfdError) {
-        setStartupTimings(current => ({
-          ...current,
-          scrfdLoadMs: performance.now() - scrfdLoadStartedAt,
-        }));
-        console.warn('[FaceDetection] SCRFD initialization failed; proceeding to MediaPipe fallback:', scrfdError);
       }
+      scrfdInitializedRef.current = true;
 
       if ((!FACE_STARTUP_OPTIMIZATIONS_ENABLED || !scrfdSessionRef.current) && !cancelled) {
         await ensureMediaPipeDetector();
@@ -490,6 +514,7 @@ export function useFaceDetection(
       setDetectorError(null);
       const scheduleDetectionLoop = (delay: number) => {
         cancelScheduledDetection();
+        scheduledDetectionAt = performance.now() + delay;
         intervalRef.current = setTimeout(() => {
           intervalRef.current = null;
           if (cancelled || shouldPause()) return;
@@ -508,11 +533,33 @@ export function useFaceDetection(
       const runDetectionLoop = async () => {
         if (cancelled || shouldPause()) return;
         const startedAt = performance.now();
+        const scheduleWaitMs = scheduledDetectionAt === null
+          ? 0
+          : Math.max(0, startedAt - scheduledDetectionAt);
+        const interDetectionGapMs = previousDetectionCompletedAt === null
+          ? null
+          : startedAt - previousDetectionCompletedAt;
+        scheduledDetectionAt = null;
         await checkFace();
         if (cancelled || shouldPause()) return;
+        const completedAt = performance.now();
+        const frame = detectionFrameRef.current;
+        const latestDetectionAt = frame?.resultArrivedAt ??
+          Math.max(...allFaceBoxesRef.current.map(box => box.detectionResultAt ?? 0));
+        if (FACE_DIAGNOSTICS_ENABLED) {
+          detectionCycleSamples.push({
+            scheduleWaitMs,
+            interDetectionGapMs,
+            detectionRunMs: completedAt - startedAt,
+            resultToStateCallMs: latestDetectionAt > 0
+              ? Math.max(0, completedAt - latestDetectionAt)
+              : null,
+          });
+        }
+        previousDetectionCompletedAt = completedAt;
         console.debug('[FaceDetection] Frame diagnostics', {
           detectedBoxes: allFaceBoxesRef.current.length,
-          durationMs: performance.now() - startedAt,
+          durationMs: completedAt - startedAt,
         });
         if (FACE_DIAGNOSTICS_ENABLED && performance.now() - scrfdTimingWindowStartedAt >= 10_000) {
           const stages = ['preprocessMs', 'inferenceMs', 'decodeMs', 'nmsMs'] as const;
@@ -529,6 +576,28 @@ export function useFaceDetection(
               samples: values.length,
             };
           }));
+          console.table([
+            ['scheduleWaitMs', 'scheduled callback -> detector starts'],
+            ['interDetectionGapMs', 'previous completion -> next detector start'],
+            ['detectionRunMs', 'detector loop duration including state setter calls'],
+            ['resultToStateCallMs', 'detection result -> loop completion; not React paint'],
+          ].map(([stage, meaning]) => {
+            const values = detectionCycleSamples
+              .map(sample => sample[stage as keyof typeof sample])
+              .filter((value): value is number => typeof value === 'number');
+            const { median, p90 } = getMedianAndP90(values);
+            return {
+              stage,
+              meaning,
+              averageMs: values.length
+                ? Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1))
+                : null,
+              p50Ms: median,
+              p90Ms: p90,
+              samples: values.length,
+            };
+          }));
+          detectionCycleSamples.length = 0;
           scrfdTimingSamples.length = 0;
           scrfdTimingWindowStartedAt = performance.now();
         }
@@ -554,17 +623,24 @@ export function useFaceDetection(
       refreshDetectionRef.current = () => Promise.resolve(null);
       cancelScheduledDetection();
       if (visibilityHandler) document.removeEventListener('visibilitychange', visibilityHandler);
+      // Keep SCRFD session alive across effect re-runs (capture step changes).
+      // Only close MediaPipe fallback.
       mediaPipeDetectorRef.current?.close();
       mediaPipeDetectorRef.current = null;
     };
   }, [
     active,
     videoRef,
-    currentAngle,
     options?.maxMissedFrames,
-    options?.modelUrl,
     options?.useMediaPipeFallback,
   ]);
+
+  const pauseDetection = useCallback(() => {
+    detectionPausedRef.current = true;
+  }, []);
+  const resumeDetection = useCallback(() => {
+    detectionPausedRef.current = false;
+  }, []);
 
   return {
     isFaceDetected,
@@ -577,6 +653,8 @@ export function useFaceDetection(
     detectorError,
     averageDetectionMs,
     refreshFaceDetection,
+    pauseDetection,
+    resumeDetection,
     startupTimings,
   };
 }

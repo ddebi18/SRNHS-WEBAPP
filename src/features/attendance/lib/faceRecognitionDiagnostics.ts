@@ -44,3 +44,15 @@ export function getMedianAndP90(values: readonly number[]): { median: number | n
     p90: sorted[Math.ceil(sorted.length * 0.9) - 1]!,
   };
 }
+
+export function getMedianAndP95(values: readonly number[]): { median: number | null; p95: number | null } {
+  if (values.length === 0) return { median: null, p95: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return {
+    median: sorted.length % 2
+      ? sorted[middle]!
+      : (sorted[middle - 1]! + sorted[middle]!) / 2,
+    p95: sorted[Math.ceil(sorted.length * 0.95) - 1]!,
+  };
+}

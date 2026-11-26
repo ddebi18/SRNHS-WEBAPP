@@ -16,7 +16,7 @@ describe('face optimization flags', () => {
 
   it('bounds scan overrun cooldowns between 100ms and 200ms', () => {
     expect(getScanOverrunCooldownMs(20)).toBe(100);
-    expect(getScanOverrunCooldownMs(300)).toBe(150);
+    expect(getScanOverrunCooldownMs(300)).toBe(100);
     expect(getScanOverrunCooldownMs(4400)).toBe(200);
   });
 

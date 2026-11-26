@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Camera,
@@ -33,9 +33,15 @@ import type { EventType } from '@/types/domain.types';
 import { isSupabaseConfigured } from '@/lib/supabase';
 import {
   FACE_DIAGNOSTICS_ENABLED,
+  FACE_DECOUPLED_BOXES_ENABLED,
   FACE_STARTUP_OPTIMIZATIONS_ENABLED,
 } from '../lib/faceOptimizationFlags';
 import { getMedianAndP90 } from '../lib/faceRecognitionDiagnostics';
+import {
+  areDecoupledOverlayTracksEqual,
+  FaceDecoupledOverlay,
+  type DecoupledFaceOverlayTrack,
+} from '../lib/faceDecoupledOverlay';
 
 interface LiveCameraFeedCardProps {
   className?: string;
@@ -63,16 +69,60 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
   const viewfinderRef = useRef<HTMLDivElement>(null);
   const rawDetectionOverlayRef = useRef<HTMLCanvasElement>(null);
   const boxAgeSamplesRef = useRef<number[]>([]);
+  const displayLatencySamplesRef = useRef<number[]>([]);
+  const sampledDetectionKeysRef = useRef(new Set<string>());
   const boxAgeWindowStartedAtRef = useRef(performance.now());
+  const decoupledOverlayRef = useRef(new FaceDecoupledOverlay());
+  const [decoupledFaces, setDecoupledFaces] = useState<DecoupledFaceOverlayTrack[]>([]);
   const webRtcConnectionRef = useRef<WebRtcStreamConnection | null>(null);
   const loggedMatchesRef = useRef<Map<string, number>>(new Map());
+  const attendanceLogWindowRef = useRef({
+    cameraId: '',
+    startedAt: performance.now(),
+    attempted: 0,
+    saved: 0,
+    failed: 0,
+  });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const timer = setInterval(() => {
       setCurrentTime(new Date().toLocaleTimeString());
     }, 1000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    attendanceLogWindowRef.current = {
+      cameraId: selectedCamera,
+      startedAt: performance.now(),
+      attempted: 0,
+      saved: 0,
+      failed: 0,
+    };
+    if (!FACE_DIAGNOSTICS_ENABLED) return;
+
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const windowStats = attendanceLogWindowRef.current;
+      const elapsedMs = now - windowStats.startedAt;
+      console.info('[Attendance] Event logging throughput (10-second window)', {
+        cameraId: windowStats.cameraId,
+        windowMs: Number(elapsedMs.toFixed(0)),
+        attempted: windowStats.attempted,
+        saved: windowStats.saved,
+        failed: windowStats.failed,
+        savedEventsPerSecond: Number((windowStats.saved * 1000 / elapsedMs).toFixed(2)),
+      });
+      attendanceLogWindowRef.current = {
+        cameraId: selectedCamera,
+        startedAt: now,
+        attempted: 0,
+        saved: 0,
+        failed: 0,
+      };
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [selectedCamera]);
 
   const cameras = [
     { id: 'cam-01', name: 'Gate 01 — Main Entrance Turnstile', location: 'Main Gate', node: 'Node-Turnstile-01', eventType: (import.meta.env.VITE_TURNSTILE_CAM_01_EVENT_TYPE || 'entry') as EventType },
@@ -142,7 +192,38 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
     startupStage,
     startupTimings,
     retryInitialization,
-  } = useFaceRecognition(videoRef, hasVideoSource, allFaceBoxesRef, detectionFrameRef);
+  } = useFaceRecognition(videoRef, hasVideoSource, allFaceBoxesRef, detectionFrameRef, selectedCamera);
+  useLayoutEffect(() => {
+    if (!FACE_DECOUPLED_BOXES_ENABLED) return;
+    if (!hasVideoSource) {
+      decoupledOverlayRef.current.reset();
+      setDecoupledFaces([]);
+      return;
+    }
+    decoupledOverlayRef.current.updateDetections(allFaceBoxes, performance.now());
+    const visible = decoupledOverlayRef.current.getVisible(performance.now());
+    setDecoupledFaces(current =>
+      areDecoupledOverlayTracksEqual(current, visible) ? current : visible
+    );
+  }, [allFaceBoxes, hasVideoSource]);
+  useLayoutEffect(() => {
+    if (!FACE_DECOUPLED_BOXES_ENABLED) return;
+    decoupledOverlayRef.current.attachRecognition(recognizedFaces);
+    const visible = decoupledOverlayRef.current.getVisible(performance.now());
+    setDecoupledFaces(current =>
+      areDecoupledOverlayTracksEqual(current, visible) ? current : visible
+    );
+  }, [recognizedFaces]);
+  useEffect(() => {
+    if (!FACE_DECOUPLED_BOXES_ENABLED || !hasVideoSource) return;
+    const timer = setInterval(() => {
+      const visible = decoupledOverlayRef.current.getVisible(performance.now());
+      setDecoupledFaces(current =>
+        areDecoupledOverlayTracksEqual(current, visible) ? current : visible
+      );
+    }, 50);
+    return () => clearInterval(timer);
+  }, [hasVideoSource]);
   const liveFaceBoxPairs = useMemo(
     () => getFreshFaceBoxPairs(
       recognizedFaces.map(face => face.box),
@@ -158,6 +239,15 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
     })),
     [allFaceBoxes, liveFaceBoxPairs, recognizedFaces]
   );
+  const overlayFaces = FACE_DECOUPLED_BOXES_ENABLED
+    ? decoupledFaces.map(track => ({
+        id: track.id,
+        box: track.box,
+        student: track.recognition?.student ?? null,
+        status: track.status,
+        diagnostic: track.recognition?.diagnostic ?? {},
+      }))
+    : liveRecognizedFaces;
   const pairedDetectionIndices = new Set(liveFaceBoxPairs.map(pair => pair.detectionIndex));
   const unmatchedFaceBoxes = allFaceBoxes.filter((_, index) => !pairedDetectionIndices.has(index));
   const liveMatchedStudents = useMemo(() => Array.from(
@@ -257,6 +347,7 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
 
   useEffect(() => {
     if (!FACE_DIAGNOSTICS_ENABLED) return;
+    if (FACE_DECOUPLED_BOXES_ENABLED) return;
     const canvas = rawDetectionOverlayRef.current;
     const parent = viewfinderRef.current;
     if (!canvas || !parent) return;
@@ -294,39 +385,57 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
   }, [allFaceBoxes, isFullscreen, overlayNow]);
 
   useEffect(() => {
-    if (!FACE_DIAGNOSTICS_ENABLED || recognizedFaces.length === 0) return;
-    const drawnAt = performance.now();
-    const drawnIndices = inspectFaceBoxOverlays(
-      recognizedFaces.map(face => face.box),
-      allFaceBoxes,
-      drawnAt
-    ).filter(check => check.visible).map(check => check.index);
-    drawnIndices.forEach(index => {
-      const face = recognizedFaces[index]!;
-      const capturedAt = face.box.frameCapturedAt ?? drawnAt;
-      const boxAgeMs = drawnAt - capturedAt;
-      boxAgeSamplesRef.current.push(boxAgeMs);
-      console.debug('[FaceOverlay] Box age at draw', {
-        trackId: face.id,
-        frameTimestamp: face.box.frameTimestamp ?? null,
-        detectorResultArrivedAt: face.box.detectionResultAt ?? null,
-        drawnAt: Number(drawnAt.toFixed(1)),
-        boxAgeMs: Number(boxAgeMs.toFixed(1)),
+    if (!FACE_DIAGNOSTICS_ENABLED) return;
+    const samples = FACE_DECOUPLED_BOXES_ENABLED
+      ? decoupledFaces.map(face => ({ id: face.id, box: face.box }))
+      : [
+          ...liveRecognizedFaces.map(face => ({ id: face.id, box: face.box })),
+          ...unmatchedFaceBoxes.map((box, index) => ({ id: `detection-${index}`, box })),
+        ];
+    if (samples.length === 0) return;
+    const frame = requestAnimationFrame(() => {
+      const drawnAt = performance.now();
+      samples.forEach(({ id, box }) => {
+        const detectedAt = box.detectionResultAt ?? box.frameCapturedAt;
+        if (detectedAt === undefined) return;
+        const sampleKey = `${detectedAt}:${box.x.toFixed(1)}:${box.y.toFixed(1)}:${box.width.toFixed(1)}:${box.height.toFixed(1)}`;
+        if (sampledDetectionKeysRef.current.has(sampleKey)) return;
+        sampledDetectionKeysRef.current.add(sampleKey);
+        const ageMs = drawnAt - detectedAt;
+        boxAgeSamplesRef.current.push(ageMs);
+        displayLatencySamplesRef.current.push(ageMs);
+        console.debug('[FaceOverlay] Detection-to-display sample', {
+          trackId: id,
+          frameTimestamp: box.frameTimestamp ?? null,
+          detectionResultAt: Number(detectedAt.toFixed(1)),
+          displayedAt: Number(drawnAt.toFixed(1)),
+          boxAgeMs: Number(ageMs.toFixed(1)),
+        });
       });
+      if (drawnAt - boxAgeWindowStartedAtRef.current < 10_000) return;
+      const boxAgeStats = getMedianAndP90(boxAgeSamplesRef.current);
+      const displayStats = getMedianAndP90(displayLatencySamplesRef.current);
+      const summary = (values: number[], p90: number | null) => ({
+        samples: values.length,
+        averageMs: values.length
+          ? Number((values.reduce((sum, age) => sum + age, 0) / values.length).toFixed(1))
+          : null,
+        p90Ms: p90,
+      });
+      console.info('[FaceOverlay] Box age summary (10-second window)', {
+        timestampBasis: 'displayedAt - detectionResultAt (actual visible box)',
+        ...summary(boxAgeSamplesRef.current, boxAgeStats.p90),
+      });
+      console.info('[FaceOverlay] Detection-to-display latency (10-second window)', {
+        ...summary(displayLatencySamplesRef.current, displayStats.p90),
+      });
+      boxAgeSamplesRef.current = [];
+      displayLatencySamplesRef.current = [];
+      sampledDetectionKeysRef.current.clear();
+      boxAgeWindowStartedAtRef.current = drawnAt;
     });
-    if (drawnAt - boxAgeWindowStartedAtRef.current < 10_000) return;
-    const values = boxAgeSamplesRef.current;
-    const { p90 } = getMedianAndP90(values);
-    console.info('[FaceOverlay] Box age summary (10-second window)', {
-      samples: values.length,
-      averageMs: values.length
-        ? Number((values.reduce((sum, age) => sum + age, 0) / values.length).toFixed(1))
-        : null,
-      p90Ms: p90,
-    });
-    boxAgeSamplesRef.current = [];
-    boxAgeWindowStartedAtRef.current = drawnAt;
-  }, [allFaceBoxes, recognizedFaces]);
+    return () => cancelAnimationFrame(frame);
+  }, [allFaceBoxes, decoupledFaces, liveRecognizedFaces, recognizedFaces, unmatchedFaceBoxes]);
 
   useEffect(() => {
     if (!useWebcam) {
@@ -419,6 +528,10 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
       }
 
       if (!reserveAttendanceEvent(loggedMatchesRef.current, logKey)) continue;
+      const eventCameraId = currentCam.id;
+      if (FACE_DIAGNOSTICS_ENABLED && attendanceLogWindowRef.current.cameraId === eventCameraId) {
+        attendanceLogWindowRef.current.attempted++;
+      }
       supabaseRecognitionAdapter.logRecognitionEvent({
         student_id: student.id,
         student_name: student.name,
@@ -429,6 +542,9 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
         room_name: currentCam.name,
         confidence_score: student.confidence,
       }).then(evt => {
+        if (FACE_DIAGNOSTICS_ENABLED && attendanceLogWindowRef.current.cameraId === eventCameraId) {
+          attendanceLogWindowRef.current.saved++;
+        }
         const timeStr = new Date(evt?.captured_at || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         setLastScanNotice({
           studentName: student.name,
@@ -438,6 +554,9 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
         });
         setTimeout(() => setLastScanNotice(null), 4000);
       }).catch(error => {
+        if (FACE_DIAGNOSTICS_ENABLED && attendanceLogWindowRef.current.cameraId === eventCameraId) {
+          attendanceLogWindowRef.current.failed++;
+        }
         loggedMatchesRef.current.delete(logKey);
         console.warn('Could not log recognized turnstile entry:', error);
         setLastScanNotice({
@@ -711,7 +830,7 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
               />
             )}
 
-            {FACE_DIAGNOSTICS_ENABLED && (
+            {FACE_DIAGNOSTICS_ENABLED && !FACE_DECOUPLED_BOXES_ENABLED && (
               <canvas
                 ref={rawDetectionOverlayRef}
                 aria-hidden="true"
@@ -719,13 +838,13 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
               />
             )}
 
-            {liveRecognizedFaces.map(face => (
+            {overlayFaces.map(face => (
               (() => {
                 const { clipped } = clampVideoFaceBox(face.box);
                 const isScanning = face.status === 'scanning';
-                const label = getRecognitionOverlayLabel(
-                  face.status,
-                  {
+                const label = FACE_DECOUPLED_BOXES_ENABLED && isScanning
+                  ? 'Scanning...'
+                  : getRecognitionOverlayLabel(face.status, {
                     studentName: face.student
                       ? `${face.student.name} · ${scanMode === 'entry' ? 'Time-In' : 'Time-Out'}`
                       : undefined,
@@ -738,7 +857,8 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
                 key={face.id}
                 title={face.diagnostic.reason ?? face.status}
                 className={cn(
-                  'absolute z-10 border-2 rounded-lg pointer-events-none transition-all duration-150',
+                  'absolute z-10 border-2 rounded-lg pointer-events-none',
+                  !FACE_DECOUPLED_BOXES_ENABLED && 'transition-all duration-150',
                   face.student
                     ? 'border-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.35)]'
                     : isScanning
@@ -770,7 +890,7 @@ export const LiveCameraFeedCard: React.FC<LiveCameraFeedCardProps> = ({ classNam
               })()
             ))}
 
-            {unmatchedFaceBoxes.map((box, index) => (
+            {!FACE_DECOUPLED_BOXES_ENABLED && unmatchedFaceBoxes.map((box, index) => (
               <div
                 key={`detected-face-${index}`}
                 title="Face detected; recognition is in progress"

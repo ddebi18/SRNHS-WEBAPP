@@ -87,13 +87,13 @@ export const TempAccessPage: React.FC = () => {
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isFaceInFrame, setIsFaceInFrame] = useState(false);
-  const [livenessPassed, setLivenessPassed] = useState(false);
-  const [livenessPrompt, setLivenessPrompt] = useState('Look straight at the camera and slowly turn your head or blink');
+  const [faceMovementObserved, setFaceMovementObserved] = useState(false);
+  const [movementPrompt, setMovementPrompt] = useState('Look at the camera and move your head slightly');
   const [capturedPhotoUrl, setCapturedPhotoUrl] = useState<string | null>(null);
   const [capturedDescriptor, setCapturedDescriptor] = useState<number[] | null>(null);
   const [capturing, setCapturing] = useState(false);
 
-  // Liveness detection tracker
+  // Tracks changes in the detected face box; this does not detect spoofing.
   const prevBoxRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
   const motionHistoryRef = useRef<number[]>([]);
 
@@ -287,7 +287,7 @@ export const TempAccessPage: React.FC = () => {
     };
   }, [currentStep]);
 
-  // 4. Liveness tracking loop
+  // 4. Face movement cue
   useEffect(() => {
     if (!cameraActive || currentStep !== 'face' || capturedPhotoUrl) return;
 
@@ -299,7 +299,7 @@ export const TempAccessPage: React.FC = () => {
         const detection = await detectAccurateFace(video, 0.45);
         if (!detection) {
           setIsFaceInFrame(false);
-          setLivenessPrompt('Position your face inside the circle');
+          setMovementPrompt('Position your face inside the circle');
           return;
         }
 
@@ -320,10 +320,10 @@ export const TempAccessPage: React.FC = () => {
             motionHistoryRef.current.reduce((a, b) => a + b, 0) / motionHistoryRef.current.length;
 
           if (avgMotion > 1.8 && avgMotion < 45) {
-            setLivenessPassed(true);
-            setLivenessPrompt('Liveness confirmed! You can now capture your face.');
-          } else if (!livenessPassed) {
-            setLivenessPrompt('Turn your head slightly or blink naturally to confirm liveness');
+            setFaceMovementObserved(true);
+            setMovementPrompt('Face movement detected. You can capture your face; this does not verify a live person.');
+          } else if (!faceMovementObserved) {
+            setMovementPrompt('Move your head slightly to continue. This check only detects movement.');
           }
         }
 
@@ -334,11 +334,11 @@ export const TempAccessPage: React.FC = () => {
     }, 250);
 
     return () => clearInterval(interval);
-  }, [cameraActive, currentStep, capturedPhotoUrl, livenessPassed]);
+  }, [cameraActive, currentStep, capturedPhotoUrl, faceMovementObserved]);
 
   // Handle Capture
   const handleCapture = async () => {
-    if (!videoRef.current || !livenessPassed) return;
+    if (!videoRef.current || !faceMovementObserved) return;
     setCapturing(true);
 
     try {
@@ -378,7 +378,7 @@ export const TempAccessPage: React.FC = () => {
   const handleRetake = () => {
     setCapturedPhotoUrl(null);
     setCapturedDescriptor(null);
-    setLivenessPassed(false);
+    setFaceMovementObserved(false);
     motionHistoryRef.current = [];
     prevBoxRef.current = null;
   };
@@ -669,7 +669,7 @@ export const TempAccessPage: React.FC = () => {
           </div>
         )}
 
-        {/* STEP 2: Biometric Face Registration with Mandatory Liveness */}
+        {/* STEP 2: Biometric Face Registration with a face movement cue */}
         {currentStep === 'face' && (
           <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-6 space-y-6 shadow-xl">
             <div className="text-center space-y-1">
@@ -678,7 +678,7 @@ export const TempAccessPage: React.FC = () => {
                 Biometric Face Registration
               </h3>
               <p className="text-xs text-neutral-400">
-                Liveness verification required: follow the on-screen prompt to enable capture
+                Move your head slightly to enable capture. This movement check does not verify that a person is live.
               </p>
             </div>
 
@@ -696,25 +696,25 @@ export const TempAccessPage: React.FC = () => {
                   {/* Oval Face Guide */}
                   <div
                     className={`absolute inset-0 pointer-events-none border-2 rounded-full m-8 transition-colors ${
-                      livenessPassed
+                      faceMovementObserved
                         ? 'border-emerald-400 shadow-[0_0_20px_rgba(52,211,153,0.4)]'
                         : isFaceInFrame
                         ? 'border-amber-400'
                         : 'border-neutral-600'
                     }`}
                   />
-                  {/* Dynamic Status / Liveness Prompt Banner */}
+                  {/* Dynamic face-movement prompt */}
                   <div className="absolute bottom-3 inset-x-3 p-2 rounded-lg bg-black/75 backdrop-blur-sm text-center text-xs">
                     <span
                       className={`font-medium ${
-                        livenessPassed
+                        faceMovementObserved
                           ? 'text-emerald-400'
                           : isFaceInFrame
                           ? 'text-amber-300'
                           : 'text-neutral-400'
                       }`}
                     >
-                      {livenessPrompt}
+                      {movementPrompt}
                     </span>
                   </div>
                 </>
@@ -745,7 +745,7 @@ export const TempAccessPage: React.FC = () => {
               {!capturedPhotoUrl ? (
                 <button
                   type="button"
-                  disabled={!livenessPassed || capturing}
+                  disabled={!faceMovementObserved || capturing}
                   onClick={handleCapture}
                   className="px-6 py-2.5 rounded-xl bg-primary hover:bg-primary-light disabled:opacity-40 text-white font-semibold text-sm shadow-md transition-all flex items-center gap-2"
                 >

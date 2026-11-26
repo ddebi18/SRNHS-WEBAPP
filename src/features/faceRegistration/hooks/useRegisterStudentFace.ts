@@ -43,25 +43,26 @@ export function useRegisterStudentFace(): UseRegisterStudentFaceReturn {
       }
       const orderedFrames = frames as NonNullable<(typeof frames)[number]>[];
 
-      let faceDescriptors = payload.faceDescriptors;
-      if (faceDescriptors !== undefined) {
-        if (faceDescriptors.length !== 3) {
-          throw new Error('Exactly three face descriptors are required: front, left, and right.');
-        }
-      } else {
-        const attempts = await extractDescriptorsFromBlobsWithDiagnostics(orderedFrames.map(frame => frame.blob));
-        if (attempts.length !== 3 || attempts.some(attempt => !attempt.descriptor)) {
-          const reasons = attempts.map((attempt, index) => (
-            `${orderedFrames[index]?.angle ?? `Frame ${index + 1}`}: ` +
-            FACE_DESCRIPTOR_EXTRACTION_FAILURE_MESSAGES[attempt.failure ?? 'inference_failed']
-          ));
-          throw new Error(
-            `A descriptor is required for every capture. ${reasons.join('; ')}. ` +
-            'Retake each indicated angle; keep the full face visible, close, and evenly lit.'
-          );
-        }
-        faceDescriptors = attempts.map(attempt => Array.from(attempt.descriptor!));
-      }
+       // Prefer descriptors captured at capture time; fall back to blob extraction.
+       let attempts = orderedFrames.map(frame =>
+         (frame as any).descriptor ? { descriptor: new Float32Array((frame as any).descriptor), failure: null } : null
+       );
+       if (attempts.some(a => !a)) {
+         const extracted = await extractDescriptorsFromBlobsWithDiagnostics(orderedFrames.map(frame => frame.blob));
+         attempts = attempts.map((a, i) => a ?? ({ descriptor: extracted[i]!.descriptor, failure: extracted[i]!.failure } as any));
+       }
+       const finalAttempts = attempts as import('@/features/attendance/lib/faceNetEngine').FaceDescriptorExtractionAttempt[];
+       if (finalAttempts.length !== 3 || finalAttempts.some(attempt => !attempt.descriptor)) {
+         const reasons = finalAttempts.map((attempt, index) => (
+           `${orderedFrames[index]?.angle ?? `Frame ${index + 1}`}: ` +
+           FACE_DESCRIPTOR_EXTRACTION_FAILURE_MESSAGES[attempt.failure ?? 'inference_failed']
+         ));
+         throw new Error(
+           `A descriptor is required for every capture. ${reasons.join('; ')}. ` +
+           'Retake each indicated angle; keep the full face visible, close, and evenly lit.'
+         );
+       }
+       const faceDescriptors = finalAttempts.map(attempt => Array.from(attempt.descriptor!));
 
       if (FACE_REGISTRATION_POSE_CHECK_ENABLED &&
         getMinimumPoseDescriptorDistance(faceDescriptors) <= REGISTRATION_MIN_POSE_DESCRIPTOR_DISTANCE) {

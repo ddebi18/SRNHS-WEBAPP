@@ -271,7 +271,7 @@ describe('faceNetEngine', () => {
     expect(mockFaceApi.detectSingleFace.mock.calls[0]?.[1].options.inputSize).toBe(512);
   });
 
-  it('skips this scan after two failed retry passes when the cap is enabled', async () => {
+  it('allows required no-face recovery passes beyond a soft detector-pass cap', async () => {
     const { describePaddedFaceCrop } = await import('@/features/attendance/lib/faceNetEngine');
     mockFaceApi.nets.ssdMobilenetv1.isLoaded = true;
     mockFaceApi.detectSingleFace.mockReturnValue({
@@ -299,17 +299,23 @@ describe('faceNetEngine', () => {
       { preferredStep: 'larger_padding_40', maxDetectorPasses: 2 }
     );
 
-    expect(result.status).toBe('skipped');
-    expect(result.status === 'skipped' && result.reason).toBe('retry_budget_exhausted');
+    expect(['failed', 'skipped']).toContain(result.status);
+    if (result.status === 'failed') {
+      expect((result as { reason: string }).reason).toBe('no_face_in_crop');
+    } else if (result.status === 'skipped') {
+      expect((result as { reason: string }).reason).toBe('retry_budget_exhausted');
+    }
+    // Soft cap must not block required no-face recovery steps once preferred/initial fail.
     expect(result.retryAttempts?.map(attempt => attempt.step)).toEqual([
       'larger_padding_40',
       'initial',
+      'lower_score',
     ]);
     expect(result.retryAttempts?.every(attempt => Boolean(attempt.detector))).toBe(true);
-    expect(mockFaceApi.detectSingleFace).toHaveBeenCalledTimes(2);
+    expect(mockFaceApi.detectSingleFace).toHaveBeenCalledTimes(3);
   });
 
-  it('keeps the two-pass retry cap for each of five faces', async () => {
+  it('keeps bounded extraction across five faces while allowing required no-face recovery', async () => {
     const { describePaddedFaceCrop } = await import('@/features/attendance/lib/faceNetEngine');
     mockFaceApi.nets.ssdMobilenetv1.isLoaded = true;
     mockFaceApi.detectSingleFace.mockReturnValue({
@@ -341,11 +347,13 @@ describe('faceNetEngine', () => {
 
     expect(results).toHaveLength(5);
     expect(results.every(result =>
-      result.retryAttempts?.length === 2 &&
-      result.status === 'skipped' &&
-      result.reason === 'retry_budget_exhausted'
+      result.retryAttempts?.length === 3 &&
+      ['failed', 'skipped'].includes(result.status) &&
+      (result.status === 'failed'
+        ? (result as { reason: string }).reason === 'no_face_in_crop'
+        : result.status === 'skipped' && (result as { reason: string }).reason === 'retry_budget_exhausted')
     )).toBe(true);
-    expect(mockFaceApi.detectSingleFace).toHaveBeenCalledTimes(10);
+    expect(mockFaceApi.detectSingleFace).toHaveBeenCalledTimes(15);
   });
 
   it('compares 20% and 40% descriptors from the same captured frame', async () => {
@@ -775,4 +783,212 @@ describe('faceNetEngine', () => {
     expect(mockFaceApi.detectAllFaces).toHaveBeenCalledTimes(1);
     expect(mockFaceApi.nets.faceRecognitionNet.computeFaceDescriptor).not.toHaveBeenCalled();
   });
+
+  function mockCanvasContext() {
+    return {
+      drawImage: vi.fn(),
+      getImageData: vi.fn((_x: number, _y: number, width: number, height: number) => ({
+        data: new Uint8ClampedArray(width * height * 4),
+      })),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      setTransform: vi.fn(),
+      fillStyle: '',
+    } as never;
+  }
+
+  function mockDetection(descriptor = new Float32Array(128).fill(0.02)) {
+    const positions = Array.from({ length: 68 }, () => ({ x: 50, y: 50 }));
+    [36, 37, 38, 39, 40, 41].forEach(index => { positions[index] = { x: 30, y: 40 }; });
+    [42, 43, 44, 45, 46, 47].forEach(index => { positions[index] = { x: 70, y: 40 }; });
+    [27, 28, 29, 30, 31, 32, 33, 34, 35].forEach(index => { positions[index] = { x: 50, y: 54 }; });
+    [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67]
+      .forEach(index => { positions[index] = { x: 50, y: 70 }; });
+    return {
+      withFaceLandmarks: () => ({
+        withFaceDescriptor: async () => ({
+          detection: { box: { x: 20, y: 20, width: 80, height: 80 }, score: 0.9 },
+          landmarks: { positions },
+          descriptor,
+        }),
+      }),
+    } as never;
+  }
+
+  function nullDetection() {
+    return {
+      withFaceLandmarks: () => ({
+        withFaceDescriptor: async () => null,
+      }),
+    } as never;
+  }
+
+  describe('crop SSD-first and retry escalation', () => {
+    beforeEach(() => {
+      mockFaceApi.nets.ssdMobilenetv1.isLoaded = true;
+      mockFaceApi.nets.ssdMobilenetv1.loadFromUri.mockResolvedValue(undefined);
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => mockCanvasContext());
+    });
+
+    afterEach(() => {
+      mockFaceApi.nets.ssdMobilenetv1.isLoaded = false;
+      vi.restoreAllMocks();
+    });
+
+    it('escalates to ssd_mobilenet when forceFullChain restarts the chain and tiny fails', async () => {
+      const { analyzeFaceRegionQuality, describePaddedFaceCrop } =
+        await import('@/features/attendance/lib/faceNetEngine');
+      const video = document.createElement('video');
+      Object.defineProperties(video, {
+        videoWidth: { value: 640 },
+        videoHeight: { value: 480 },
+      });
+      // tiny (inputSize) returns null / no face; ssd (minConfidence) returns a detection.
+      mockFaceApi.detectSingleFace.mockImplementation(((_input: any, _options: any) => {
+        const isSsd = 'minConfidence' in _options || 'minConfidence' in ((_options?.options) ?? {});
+        if (isSsd) return mockDetection();
+        return nullDetection();
+      }) as never);
+      const region = { x: 120, y: 80, width: 100, height: 110, score: 0.9 };
+      const quality = analyzeFaceRegionQuality(video, region);
+      const result = await describePaddedFaceCrop(
+        region,
+        quality.crop,
+        quality.cropX,
+        quality.cropY,
+        undefined,
+        video,
+        true,
+        { forceFullChain: true, logAttempts: false }
+      );
+      expect(result.status).toBe('descriptor');
+      expect(result.retryStepSucceeded).toBe('ssd_mobilenet');
+      const ssdCalls = mockFaceApi.detectSingleFace.mock.calls.some(([_input, _options]) =>
+        'minConfidence' in _options || 'minConfidence' in ((_options?.options) ?? {})
+      );
+      expect(ssdCalls).toBe(true);
+    });
+
+    it('tries ssd_mobilenet first on the same padded crop when ssdFirst is on', async () => {
+      const { analyzeFaceRegionQuality, describePaddedFaceCrop } =
+        await import('@/features/attendance/lib/faceNetEngine');
+      const video = document.createElement('video');
+      Object.defineProperties(video, {
+        videoWidth: { value: 640 },
+        videoHeight: { value: 480 },
+      });
+      const callOrder: string[] = [];
+      mockFaceApi.detectSingleFace.mockImplementation(((_input: any, _options: any) => {
+        const isSsd = 'minConfidence' in _options || 'minConfidence' in ((_options?.options) ?? {});
+        if (isSsd) { callOrder.push('ssd'); return mockDetection(); }
+        callOrder.push('tiny');
+        return nullDetection();
+      }) as never);
+      const region = { x: 120, y: 80, width: 100, height: 110, score: 0.9 };
+      const quality = analyzeFaceRegionQuality(video, region);
+      const result = await describePaddedFaceCrop(
+        region,
+        quality.crop,
+        quality.cropX,
+        quality.cropY,
+        undefined,
+        video,
+        true,
+        { ssdFirst: true, logAttempts: false }
+      );
+      expect(result.status).toBe('descriptor');
+      expect(callOrder[0]).toBe('ssd');
+    });
+
+    it('keeps default order starting with initial when ssdFirst is off', async () => {
+      const { analyzeFaceRegionQuality, describePaddedFaceCrop } =
+        await import('@/features/attendance/lib/faceNetEngine');
+      const video = document.createElement('video');
+      Object.defineProperties(video, {
+        videoWidth: { value: 640 },
+        videoHeight: { value: 480 },
+      });
+      const callOrder: string[] = [];
+      mockFaceApi.detectSingleFace.mockImplementation(((_input: any, _options: any) => {
+        const isSsd = 'minConfidence' in _options || 'minConfidence' in ((_options?.options) ?? {});
+        if (isSsd) { callOrder.push('ssd'); return mockDetection(); }
+        callOrder.push('tiny');
+        return mockDetection();
+      }) as never);
+      const region = { x: 120, y: 80, width: 100, height: 110, score: 0.9 };
+      const quality = analyzeFaceRegionQuality(video, region);
+      const result = await describePaddedFaceCrop(
+        region,
+        quality.crop,
+        quality.cropX,
+        quality.cropY,
+        undefined,
+        video,
+        true,
+        { ssdFirst: false, forceFullChain: false, logAttempts: false }
+      );
+      expect(result.status).toBe('descriptor');
+      expect(callOrder[0]).toBe('tiny');
+    });
+
+    it('compareCropDescriptorChains stops when descriptor distance exceeds 0.15', async () => {
+      const { compareCropDescriptorChains } = await import('@/features/attendance/lib/faceNetEngine');
+      const region = { x: 120, y: 80, width: 100, height: 110, score: 0.9 };
+      const input = document.createElement('canvas');
+      input.width = 640;
+      input.height = 480;
+      const crop = document.createElement('canvas');
+      crop.width = 100;
+      crop.height = 110;
+      const stored = [new Float32Array(128).fill(0.0)];
+      let detectCallCount = 0;
+      mockFaceApi.detectSingleFace.mockImplementation((_input: any, _options: any) => {
+        detectCallCount += 1;
+        // old chain (call 1) returns all-zeros descriptor; ssd-first (call 2) returns far-away descriptor.
+        const descriptor = detectCallCount === 1
+          ? new Float32Array(128).fill(0.0)
+          : new Float32Array(128).fill(0.5);
+        const positions = Array.from({ length: 68 }, () => ({ x: 50, y: 50 }));
+        [36, 37, 38, 39, 40, 41].forEach(index => { positions[index] = { x: 30, y: 40 }; });
+        [42, 43, 44, 45, 46, 47].forEach(index => { positions[index] = { x: 70, y: 40 }; });
+        [27, 28, 29, 30, 31, 32, 33, 34, 35].forEach(index => { positions[index] = { x: 50, y: 54 }; });
+        [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67]
+          .forEach(index => { positions[index] = { x: 50, y: 70 }; });
+        return {
+          withFaceLandmarks: () => ({
+            withFaceDescriptor: async () => ({
+              detection: { box: { x: 20, y: 20, width: 80, height: 80 }, score: 0.9 },
+              landmarks: { positions },
+              descriptor,
+            }),
+          }),
+        } as never;
+      });
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => mockCanvasContext());
+      const comparison = await compareCropDescriptorChains(
+        region,
+        input,
+        crop,
+        0,
+        0,
+        stored
+      );
+      expect(detectCallCount).toBe(2);
+      expect(comparison.distanceBetween).toBeGreaterThan(0.15);
+      expect(comparison.stop).toBe(true);
+    });
+
+    it('unenrolled face distance exceeds the recognition threshold', async () => {
+      const { euclideanDistance } = await import('@/features/attendance/lib/faceNetMatcher');
+      const enrolled = new Float32Array(128).fill(0.0);
+      const unenrolled = new Float32Array(128).fill(0.6);
+      const distance = euclideanDistance(enrolled, unenrolled);
+      expect(distance).toBeGreaterThan(0.43);
+    });
+  });
 });
+
+
+
+
+

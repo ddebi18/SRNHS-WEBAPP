@@ -1,34 +1,14 @@
 import * as faceapi from '@vladmandic/face-api';
 
-/**
- * TESDA BSRS (Biometric-enabled Scholarship Registration System)
- * MegaMatcher Face Engine Specifications & Recommendations
- *
- * Core Standards Implemented:
- * 1. Native Interpupillary Distance (IOD):
- *    - 32px: Minimal distance between eyes for template extraction
- *    - 64px+: Recommended distance for high accuracy matching
- *    - 80px+: Minimal distance for reliable liveness check (100px+ optimal)
- * 2. Head Posture Tolerances:
- *    - Head Roll (tilt):  ±15° default (sufficient for near-frontal)
- *    - Head Pitch (nod):  ±15° from frontal position (up to ±25° if multi-view enrolled)
- *    - Head Yaw (bobble): ±15° for near-frontal scanning (up to ±90° if multi-view enrolled)
- * 3. Pre-Extraction Liveness Gate:
- *    - Performed BEFORE feature extraction. If liveness fails, features are not extracted.
- *    - Single face constraint: exactly one face in stream.
- * 4. Mask / Respirator Mode:
- *    - Lower-face checks disabled; periocular IOD and eye-level features enforced.
- */
+export const MINIMUM_EYE_DISTANCE_PX = 32;
+export const RECOMMENDED_EYE_DISTANCE_PX = 64;
+export const MINIMUM_FACE_SIZE_EYE_DISTANCE_PX = 80;
+export const OPTIMAL_FACE_SIZE_EYE_DISTANCE_PX = 100;
 
-export const TESDA_MIN_IOD_PX = 32;
-export const TESDA_RECOMMENDED_IOD_PX = 64;
-export const TESDA_LIVENESS_MIN_IOD_PX = 80;
-export const TESDA_LIVENESS_OPTIMAL_IOD_PX = 100;
-
-export const TESDA_MAX_ROLL_DEG = 15;
-export const TESDA_MAX_PITCH_DEG = 15;
-export const TESDA_MAX_YAW_DEG = 15;
-export const TESDA_MULTI_ENROLL_PITCH_DEG = 25;
+export const MAX_FACE_ROLL_DEG = 15;
+export const MAX_FACE_PITCH_DEG = 15;
+export const MAX_FACE_YAW_DEG = 15;
+export const MULTI_VIEW_MAX_FACE_PITCH_DEG = 25;
 
 export interface EyeCenterPoints {
   leftEyeCenter: { x: number; y: number };
@@ -41,28 +21,28 @@ export interface HeadPoseResult {
   yawDeg: number;    // Turn left/right
 }
 
-export interface TesdaQualityResult {
+export interface FaceGeometryQualityResult {
   passed: boolean;
-  nativeIOD: number;
+  eyeDistancePx: number;
   pose: HeadPoseResult;
-  livenessEligible: boolean;
-  isHighAccuracy: boolean;
+  meetsMinimumFaceSize: boolean;
+  meetsRecommendedEyeDistance: boolean;
   rejectionReason:
     | null
     | 'MULTIPLE_FACES'
     | 'IOD_CRITICAL_TOO_LOW'
     | 'IOD_BELOW_RECOMMENDED'
-    | 'IOD_LIVENESS_TOO_LOW'
+    | 'IOD_BELOW_MINIMUM_FACE_SIZE'
     | 'ROLL_TOLERANCE_EXCEEDED'
     | 'PITCH_TOLERANCE_EXCEEDED'
     | 'YAW_TOLERANCE_EXCEEDED';
   userGuidance: string;
 }
 
-export interface TesdaQualityOptions {
+export interface FaceGeometryQualityOptions {
   isMaskWorn?: boolean;
   multiViewEnrolled?: boolean;
-  strictLivenessRequired?: boolean;
+  requireMinimumFaceSize?: boolean;
 }
 
 /**
@@ -97,7 +77,7 @@ export function computeNativeEyeCenters(
  * Native Interpupillary Distance (IOD) in pixels.
  * Must be computed from native camera frame pixels, not scaled down.
  */
-export function computeNativeIOD(
+export function computeEyeDistancePx(
   pts: Array<{ x: number; y: number }> | faceapi.Point[]
 ): number {
   if (!pts || pts.length < 48) return 0;
@@ -165,113 +145,105 @@ export function computeHeadPose(
 }
 
 /**
- * Validates face quality against TESDA BSRS MegaMatcher specifications.
- * Evaluates IOD tiers and posture angles (roll, pitch, yaw).
+ * Measures eye distance and estimates face roll, pitch, and yaw from landmarks.
  */
-export function evaluateTesdaQuality(
+export function evaluateFaceGeometryQuality(
   pts: Array<{ x: number; y: number }> | faceapi.Point[] | null | undefined,
   _box?: { width: number; height: number } | null,
-  options?: TesdaQualityOptions
-): TesdaQualityResult {
+  options?: FaceGeometryQualityOptions
+): FaceGeometryQualityResult {
   if (!pts || pts.length < 68) {
     return {
       passed: false,
-      nativeIOD: 0,
+      eyeDistancePx: 0,
       pose: { rollDeg: 0, pitchDeg: 0, yawDeg: 0 },
-      livenessEligible: false,
-      isHighAccuracy: false,
+      meetsMinimumFaceSize: false,
+      meetsRecommendedEyeDistance: false,
       rejectionReason: 'IOD_CRITICAL_TOO_LOW',
       userGuidance: 'Please position your face within the camera frame.',
     };
   }
 
-  const nativeIOD = Math.round(computeNativeIOD(pts));
+  const eyeDistancePx = Math.round(computeEyeDistancePx(pts));
+  const meetsMinimumFaceSize = eyeDistancePx >= MINIMUM_FACE_SIZE_EYE_DISTANCE_PX;
+  const meetsRecommendedEyeDistance = eyeDistancePx >= RECOMMENDED_EYE_DISTANCE_PX;
   const pose = computeHeadPose(pts);
   const isMask = Boolean(options?.isMaskWorn);
   const multiView = Boolean(options?.multiViewEnrolled);
 
-  const maxPitch = multiView ? TESDA_MULTI_ENROLL_PITCH_DEG : TESDA_MAX_PITCH_DEG;
-  const maxYaw = TESDA_MAX_YAW_DEG; // Near-frontal for reliable real-time recognition
+  const maxPitch = multiView ? MULTI_VIEW_MAX_FACE_PITCH_DEG : MAX_FACE_PITCH_DEG;
+  const maxYaw = MAX_FACE_YAW_DEG;
 
-  // 1. Critical IOD Check (< 32px: TESDA states template extraction is unreliable)
-  if (nativeIOD < TESDA_MIN_IOD_PX) {
+  if (eyeDistancePx < MINIMUM_EYE_DISTANCE_PX) {
     return {
       passed: false,
-      nativeIOD,
+      eyeDistancePx,
       pose,
-      livenessEligible: false,
-      isHighAccuracy: false,
+      meetsMinimumFaceSize,
+      meetsRecommendedEyeDistance,
       rejectionReason: 'IOD_CRITICAL_TOO_LOW',
-      userGuidance: `Move closer to camera (Eye resolution too low: ${nativeIOD}px / min ${TESDA_MIN_IOD_PX}px).`,
+      userGuidance: `Move closer to camera (eye distance ${eyeDistancePx}px / min ${MINIMUM_EYE_DISTANCE_PX}px).`,
     };
   }
 
-  // 2. Head Roll Check (Tilt > ±15°)
-  if (Math.abs(pose.rollDeg) > TESDA_MAX_ROLL_DEG) {
+  if (Math.abs(pose.rollDeg) > MAX_FACE_ROLL_DEG) {
     return {
       passed: false,
-      nativeIOD,
+      eyeDistancePx,
       pose,
-      livenessEligible: false,
-      isHighAccuracy: false,
+      meetsMinimumFaceSize,
+      meetsRecommendedEyeDistance,
       rejectionReason: 'ROLL_TOLERANCE_EXCEEDED',
-      userGuidance: `Keep your head upright (Tilt: ${Math.abs(pose.rollDeg)}° > max ${TESDA_MAX_ROLL_DEG}°).`,
+      userGuidance: `Keep your head upright (tilt: ${Math.abs(pose.rollDeg)}° > max ${MAX_FACE_ROLL_DEG}°).`,
     };
   }
 
-  // 3. Head Yaw Check (Turn > ±15° for near-frontal)
   if (Math.abs(pose.yawDeg) > maxYaw) {
     return {
       passed: false,
-      nativeIOD,
+      eyeDistancePx,
       pose,
-      livenessEligible: false,
-      isHighAccuracy: false,
+      meetsMinimumFaceSize,
+      meetsRecommendedEyeDistance,
       rejectionReason: 'YAW_TOLERANCE_EXCEEDED',
-      userGuidance: `Look directly at the camera (Turn angle: ${Math.abs(pose.yawDeg)}° > max ${maxYaw}°).`,
+      userGuidance: `Look directly at the camera (turn angle: ${Math.abs(pose.yawDeg)}° > max ${maxYaw}°).`,
     };
   }
 
-  // 4. Head Pitch Check (Nod up/down > ±15°, bypass if mask is worn)
   if (!isMask && Math.abs(pose.pitchDeg) > maxPitch) {
     return {
       passed: false,
-      nativeIOD,
+      eyeDistancePx,
       pose,
-      livenessEligible: false,
-      isHighAccuracy: false,
+      meetsMinimumFaceSize,
+      meetsRecommendedEyeDistance,
       rejectionReason: 'PITCH_TOLERANCE_EXCEEDED',
-      userGuidance: `Level your head with the camera (Pitch: ${Math.abs(pose.pitchDeg)}° > max ${maxPitch}°).`,
+      userGuidance: `Level your head with the camera (pitch: ${Math.abs(pose.pitchDeg)}° > max ${maxPitch}°).`,
     };
   }
 
-  // Liveness qualification tier: TESDA requires IOD >= 80px (100px+ optimal)
-  const livenessEligible = nativeIOD >= TESDA_LIVENESS_MIN_IOD_PX;
-
-  // Strict liveness check requested:
-  if (options?.strictLivenessRequired && !livenessEligible) {
+  if (options?.requireMinimumFaceSize && !meetsMinimumFaceSize) {
     return {
       passed: false,
-      nativeIOD,
+      eyeDistancePx,
       pose,
-      livenessEligible: false,
-      isHighAccuracy: nativeIOD >= TESDA_RECOMMENDED_IOD_PX,
-      rejectionReason: 'IOD_LIVENESS_TOO_LOW',
-      userGuidance: `Step closer for liveness check (${nativeIOD}px / min ${TESDA_LIVENESS_MIN_IOD_PX}px).`,
+      meetsMinimumFaceSize,
+      meetsRecommendedEyeDistance,
+      rejectionReason: 'IOD_BELOW_MINIMUM_FACE_SIZE',
+      userGuidance: `Step closer (eye distance ${eyeDistancePx}px / min ${MINIMUM_FACE_SIZE_EYE_DISTANCE_PX}px).`,
     };
   }
 
-  const isHighAccuracy = nativeIOD >= TESDA_RECOMMENDED_IOD_PX;
-  const userGuidance = !isHighAccuracy
-    ? `Step closer for optimal accuracy (${nativeIOD}px / recommended ${TESDA_RECOMMENDED_IOD_PX}px).`
+  const userGuidance = !meetsRecommendedEyeDistance
+    ? `Step closer for a larger face in the frame (eye distance ${eyeDistancePx}px / recommended ${RECOMMENDED_EYE_DISTANCE_PX}px).`
     : 'Face aligned. Hold steady.';
 
   return {
     passed: true,
-    nativeIOD,
+    eyeDistancePx,
     pose,
-    livenessEligible,
-    isHighAccuracy,
+    meetsMinimumFaceSize,
+    meetsRecommendedEyeDistance,
     rejectionReason: null,
     userGuidance,
   };

@@ -170,7 +170,7 @@ const router = createBrowserRouter([
   {
     path: '/gate-log',
     element: (
-      <ProtectedRoute allowedRoles={['admin']}>
+      <ProtectedRoute allowedRoles={['admin', 'teacher']}>
         <Suspense fallback={<LoadingSpinner />}>
           <GateLogPage />
         </Suspense>

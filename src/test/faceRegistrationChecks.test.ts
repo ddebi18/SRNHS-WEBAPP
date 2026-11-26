@@ -6,7 +6,11 @@ import {
   imageQualityGuidance,
   measureImageQuality,
   REGISTRATION_MIN_BRIGHTNESS,
+  REGISTRATION_MIN_DETECTOR_SCORE,
+  REGISTRATION_MIN_FACE_SIZE_PX,
   REGISTRATION_MIN_POSE_DESCRIPTOR_DISTANCE,
+  REGISTRATION_MIN_SHARPNESS,
+  REGISTRATION_FRONT_MAX_YAW_DEG,
 } from '@/features/faceRegistration/lib/registrationChecks';
 
 const face = (noseX: number) => ({
@@ -28,11 +32,55 @@ describe('registration pose checks', () => {
   });
 
   it('accepts a measured left turn within the configured range', () => {
-    const result = checkRegistrationPose('left', face(165));
+    const result = checkRegistrationPose('left', face(135));
+
+    expect(result.accepted).toBe(true);
+    expect(result.pose?.yawDeg).toBeLessThanOrEqual(-15);
+    expect(result.pose?.yawDeg).toBeGreaterThanOrEqual(-40);
+  });
+
+  it('accepts a measured right turn within the configured range', () => {
+    const result = checkRegistrationPose('right', face(165));
 
     expect(result.accepted).toBe(true);
     expect(result.pose?.yawDeg).toBeGreaterThanOrEqual(15);
-    expect(result.pose?.yawDeg).toBeLessThanOrEqual(35);
+    expect(result.pose?.yawDeg).toBeLessThanOrEqual(40);
+  });
+
+  it('rejects left turn beyond configurable max yaw', () => {
+    const result = checkRegistrationPose('left', face(100));
+
+    expect(result.accepted).toBe(false);
+    expect(result.pose?.yawDeg).toBeLessThan(-40);
+  });
+
+  it('rejects right turn beyond configurable max yaw', () => {
+    const result = checkRegistrationPose('right', face(200));
+
+    expect(result.accepted).toBe(false);
+    expect(result.pose?.yawDeg).toBeGreaterThan(40);
+  });
+
+  it('accepts side yaw at the new max boundary of 40 degrees', () => {
+    const leftResult = checkRegistrationPose('left', face(110));   // yaw ~-37
+    const rightResult = checkRegistrationPose('right', face(190)); // yaw ~+37
+    expect(leftResult.accepted).toBe(true);
+    expect(rightResult.accepted).toBe(true);
+  });
+
+  it('keeps front range unchanged at +/-10 degrees', () => {
+    expect(REGISTRATION_FRONT_MAX_YAW_DEG).toBe(10);
+    const frontOk = checkRegistrationPose('front', face(150));   // yaw ~0
+    const frontTooFar = checkRegistrationPose('front', face(140)); // yaw ~-11
+    expect(frontOk.accepted).toBe(true);
+    expect(frontTooFar.accepted).toBe(false);
+  });
+
+  it('keeps quality limits unchanged', () => {
+    expect(REGISTRATION_MIN_FACE_SIZE_PX).toBe(120);
+    expect(REGISTRATION_MIN_DETECTOR_SCORE).toBe(0.6);
+    expect(REGISTRATION_MIN_SHARPNESS).toBe(50);
+    expect(REGISTRATION_MIN_BRIGHTNESS).toBe(45);
   });
 
   it('estimates roll from the SCRFD eye line', () => {

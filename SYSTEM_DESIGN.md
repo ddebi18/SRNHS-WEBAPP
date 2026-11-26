@@ -197,13 +197,14 @@ graph TD
   - **Security Barrier:** Strict admin-only rendering. Completely hidden from faculty teachers to prevent unauthorized surveillance of gate traffic.
 * **Discussion:**
   Provides turnstile operators and school principals with real-time operational feedback. If a camera lens is occluded or disconnected, the status badge updates to `Disconnected` or `Reconnecting` to trigger maintenance.
+  The opt-in `VITE_FACE_DECOUPLED_BOXES` mode renders detector-backed tracks independently of recognition results, predicts motion for at most 400 ms, and drops tracks after 600 ms without detection support. Recognition still uses the existing crop path in both modes; detection-snapshot crops are deferred to avoid changing descriptor results during this overlay comparison. Dev diagnostics report detector scheduling, scan scheduling/lock rejections, detection-to-display latency, and crop timing.
 
 ### Module 11: QR-Based Student Temporary Access Portal
 * **Location:** `src/features/tempAccess/`, `src/routes/TempAccessPage.tsx`, `src/features/tempAccess/components/GenerateAccessQrModal.tsx`
 * **Layout:** A two-part module: (a) a staff-side QR generation modal and (b) a public student-facing self-service portal reachable at `/temp-access/:token`.
 * **Presentation:**
   - **Staff side (GenerateAccessQrModal):** LRN text input with Zod 12-digit validation, confirm-before-generate student preview card (name, section, photo), purpose selector (`Face Registration` | `Guardian Update` | `Both`), TTL picker (15 / 30 / 60 min). Generates a scannable QR code + copyable URL, with Realtime status subscription showing live grant completion.
-  - **Student side (TempAccessPage):** Token validated on load (expired / already-used / revoked states shown). Countdown timer to expiry. Step 1 — live camera feed with liveness detection (head movement / blink tracking) and FaceNet 128D embedding capture. Step 2 — guardian details form (name, relationship, Philippine mobile regex, optional email). Single-use: upon submission, token is atomically marked `completed` and cannot be reused.
+  - **Student side (TempAccessPage):** Token validated on load (expired / already-used / revoked states shown). Countdown timer to expiry. Step 1 — camera feed with a face-box movement cue (not a spoof check) and FaceNet 128D embedding capture. Step 2 — guardian details form (name, relationship, Philippine mobile regex, optional email). Single-use: upon submission, token is atomically marked `completed` and cannot be reused.
 * **Discussion:**
   Eliminates all student username/password authentication while still enabling controlled biometric enrollment and guardian data self-service. A teacher generates a scoped, time-limited token per student. The token URL is delivered via QR code display on a shared kiosk or printed slip. The student completes the portal on their own phone or a school device. After completion, the grant is permanently invalidated — scanning the same QR a second time renders a "Token already used" error page. This satisfies the principle of **minimum necessary access** under RA 10173.
 
@@ -465,7 +466,7 @@ sequenceDiagram
     Portal->>DB: validateAccessToken(token)
     DB-->>Portal: { valid: true, purpose, student, expires_at }
     Portal->>Student: Show face capture viewfinder (if purpose includes face_registration)
-    Student->>Portal: Pass liveness check → capture FaceNet 128D embedding
+    Student->>Portal: Complete face movement cue → capture FaceNet 128D embedding
     Portal->>Student: Show guardian details form (if purpose includes guardian_update)
     Student->>Portal: Submit guardian name, relationship, phone
     Portal->>DB: completeAccessGrant({ token, faceDescriptors, guardianDetails })

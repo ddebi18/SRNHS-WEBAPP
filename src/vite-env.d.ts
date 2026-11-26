@@ -19,6 +19,8 @@ interface ImportMetaEnv {
   readonly VITE_FACE_ATTEMPT_LOGS?: string;
   readonly VITE_FACE_CROP_DETECTOR_INPUT_SIZE?: string;
   readonly VITE_FACE_MOTION_OPTIMIZATIONS?: string;
+  readonly VITE_FACE_DECOUPLED_BOXES?: string;
+  readonly VITE_FACE_LIVENESS_MODE?: string;
   readonly VITE_FACE_REGISTRATION_POSE_CHECK?: string;
 }
 

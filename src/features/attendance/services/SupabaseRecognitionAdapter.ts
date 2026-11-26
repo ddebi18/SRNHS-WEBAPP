@@ -211,13 +211,26 @@ class SupabaseRecognitionAdapterImpl implements RecognitionAdapter {
     candidate_student_ids?: RecognitionEvent['candidate_student_ids'];
     captured_image_path?: string | null;
   }): Promise<RecognitionEvent> {
-    // 1. ALWAYS log to local adapter first (updates UI, logs to localStorage, sends SMS)
-    const localEvent = await mockRecognitionAdapter.logRecognitionEvent(eventData);
-
-    if (!supabase) return localEvent;
-
     const isSecurityEvent = eventData.status === 'unidentified' || eventData.status === 'ambiguous';
     const hasValidStudent = eventData.student_id && isValidUUID(eventData.student_id);
+
+    // Matched events: write locally first — the local write dedupes with the cloud write
+    // via attendanceEventKey (same student + type + date → same key).
+    // Security events (unidentified/ambiguous): SKIP the local mock write. Local mock creates
+    // an ID like evt-sim-* while Supabase cloud creates a UUID. getEvents() keys security
+    // events by security_${id}, so different IDs → duplicate Gate Log rows. Cloud is the
+    // source of truth and LiveGateLog subscribes to Supabase real-time updates.
+    let localEvent: RecognitionEvent | null = null;
+    if (!isSecurityEvent) {
+      localEvent = await mockRecognitionAdapter.logRecognitionEvent(eventData);
+      if (!supabase) return localEvent;
+    }
+
+    if (!supabase) {
+      // No Supabase configured: fall back to local-only write for security events too.
+      localEvent = await mockRecognitionAdapter.logRecognitionEvent(eventData);
+      return localEvent;
+    }
 
     if (!isSecurityEvent && !hasValidStudent) {
       throw new Error('Cloud gate log was not saved: the student has no valid cloud record ID. The scan remains local only.');
@@ -246,9 +259,11 @@ class SupabaseRecognitionAdapterImpl implements RecognitionAdapter {
       insertPayload.captured_image_path = eventData.captured_image_path;
     }
 
-    const { error: insertErr } = await supabase
+    const { data: insertedRows, error: insertErr } = await supabase
       .from('recognition_events')
-      .insert(insertPayload);
+      .insert(insertPayload)
+      .select('id')
+      .single();
 
     if (insertErr) {
       if (
@@ -256,13 +271,62 @@ class SupabaseRecognitionAdapterImpl implements RecognitionAdapter {
         insertErr.message.includes('recognition_events_student_event_manila_day_uidx')
       ) {
         console.info('[Supabase] Duplicate daily attendance event suppressed by the database.');
-        return localEvent;
+        return localEvent ?? this.cloudEventFromInsert(eventData);
       }
       throw new Error(`Cloud gate log failed; the scan remains local only: ${insertErr.message}`);
     }
 
     console.log('[Supabase] ✓ Recognition event recorded in cloud');
-    return localEvent;
+    return localEvent ?? this.cloudEventFromInsert(eventData, insertedRows?.id);
+  }
+
+  /** Build a RecognitionEvent mirroring what Supabase cloud wrote, for security events
+   * where the local mock write was skipped (to avoid duplicate Gate Log rows).
+   *
+   * cloudId is the real Supabase row UUID (captured via .select('id').single()). Without it,
+   * we would fabricate an ID that never matches Gate Log rows, breaking lookups by event ID.
+   */
+  private cloudEventFromInsert(eventData: {
+    student_id?: string | null;
+    student_name?: string;
+    student_lrn?: string;
+    student_photo?: string;
+    section_name?: string;
+    event_type: EventType;
+    camera_id: string;
+    gate_id: string;
+    room_id?: string;
+    room_name?: string;
+    confidence_score: number;
+    status?: RecognitionEvent['status'];
+    top_similarity_score?: number;
+    candidate_student_ids?: RecognitionEvent['candidate_student_ids'];
+    captured_image_path?: string | null;
+  }, cloudId?: string): RecognitionEvent {
+    const now = new Date().toISOString();
+    return {
+      id: cloudId ?? `evt-cloud-${Date.now()}`,
+      student_id: eventData.student_id ?? undefined,
+      student_name: eventData.student_name ?? undefined,
+      student_lrn: eventData.student_lrn ?? undefined,
+      student_photo: eventData.student_photo ?? undefined,
+      section_name: eventData.section_name ?? undefined,
+      event_type: eventData.event_type,
+      camera_id: eventData.camera_id,
+      gate_id: eventData.gate_id,
+      room_id: undefined,
+      room_name: eventData.room_name ?? undefined,
+      subject_title: undefined,
+      confidence_score: eventData.confidence_score,
+      source: 'camera',
+      status: eventData.status,
+      top_similarity_score: eventData.top_similarity_score,
+      candidate_student_ids: eventData.candidate_student_ids ?? [],
+      captured_image_path: eventData.captured_image_path ?? undefined,
+      captured_image_url: null,
+      detection_count: 1,
+      captured_at: now,
+    };
   }
 }
 

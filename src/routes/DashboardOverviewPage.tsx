@@ -61,7 +61,11 @@ export const DashboardOverviewPage: React.FC = () => {
   // Derived metrics from real stored data
   const enrolledCount = getStoredStudents().length;
   const todayStr = new Date().toDateString();
-  const todayScans = recentEvents.filter(
+  // Exclude unidentified/ambiguous scans from dashboard metrics — they are not verified attendance.
+  const validEvents = recentEvents.filter(
+    e => e.status !== 'unidentified' && e.status !== 'ambiguous'
+  );
+  const todayScans = validEvents.filter(
     e => new Date(e.captured_at).toDateString() === todayStr
   );
   const todayScansCount = todayScans.length;
@@ -92,7 +96,8 @@ export const DashboardOverviewPage: React.FC = () => {
   const schoolYearStart = now.getMonth() >= 5 ? now.getFullYear() : now.getFullYear() - 1;
   const schoolYear = `S.Y. ${schoolYearStart}–${schoolYearStart + 1}`;
 
-  const latestScan = recentEvents[0];
+  // Latest verified scan (excludes unidentified/ambiguous security events).
+  const latestScan = validEvents[0];
 
   return (
     <>

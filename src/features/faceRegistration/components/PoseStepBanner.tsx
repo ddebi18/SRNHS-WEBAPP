@@ -2,12 +2,12 @@ import React from 'react';
 import { UserCheck, ArrowLeft, ArrowRight, Camera } from 'lucide-react';
 import { SessionStep } from '../hooks/useFaceCaptureSession';
 
-interface LivenessStepBannerProps {
+interface PoseStepBannerProps {
   currentStep: SessionStep;
   studentName: string;
 }
 
-export const LivenessStepBanner: React.FC<LivenessStepBannerProps> = ({ currentStep, studentName }) => {
+export const PoseStepBanner: React.FC<PoseStepBannerProps> = ({ currentStep, studentName }) => {
   let title = '';
   let instruction = '';
   let Icon = Camera;
@@ -45,6 +45,9 @@ export const LivenessStepBanner: React.FC<LivenessStepBannerProps> = ({ currentS
         </div>
         <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mt-0.5 leading-relaxed">
           {instruction}
+        </p>
+        <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+          These directions guide capture angles only; they are not a spoof check.
         </p>
       </div>
     </div>

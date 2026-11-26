@@ -195,7 +195,7 @@ export function preprocessVideoFrame(video: HTMLVideoElement | HTMLCanvasElement
   } else {
     canvasOffscreen.width = targetSize;
     canvasOffscreen.height = targetSize;
-    context = canvasOffscreen.getContext('2d');
+    context = canvasOffscreen.getContext('2d', { willReadFrequently: true });
   }
   if (!context) throw new Error('Failed to get canvas 2d context');
 

@@ -7,21 +7,27 @@ import { useFaceDetection } from '../hooks/useFaceDetection';
 import { useFaceCaptureSession } from '../hooks/useFaceCaptureSession';
 import { useRegisterStudentFace } from '../hooks/useRegisterStudentFace';
 import { CameraPreview } from './CameraPreview';
-import { LivenessStepBanner } from './LivenessStepBanner';
+import { PoseStepBanner } from './PoseStepBanner';
 import { CaptureProgressDots } from './CaptureProgressDots';
 import { CapturedFrameThumbnails } from './CapturedFrameThumbnails';
 import { ConsentConfirmCheckbox } from './ConsentConfirmCheckbox';
 import { CaptureControls } from './CaptureControls';
 import {
   FACE_DIAGNOSTICS_ENABLED,
-  FACE_REGISTRATION_SCRFD_500M_ENABLED,
 } from '@/features/attendance/lib/faceOptimizationFlags';
+import { warmUpFaceNetModels } from '@/features/attendance/lib/faceNetEngine';
 import {
   checkRegistrationPose,
   FACE_REGISTRATION_POSE_CHECK_ENABLED,
   getRegistrationPreviewAgeMs,
   imageQualityGuidance,
+  isYawInRange,
+  isYawOutOfRangeByMargin,
   measureDownscaledCanvasQuality,
+  PoseHysteresis,
+  PoseSmoother,
+  ReadinessDiagnostics,
+  REGISTRATION_MAX_ROLL_DEG,
   type RegistrationCapturePreview,
 } from '../lib/registrationChecks';
 
@@ -47,7 +53,6 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
     capturedFrames,
     consentConfirmed,
     isAllCaptured,
-    hasAllDescriptors,
     isValidatingCapture,
     captureProgress,
     captureErrors,
@@ -68,14 +73,14 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
     detectorError,
     averageDetectionMs,
     refreshFaceDetection,
+    pauseDetection,
+    resumeDetection,
   } = useFaceDetection(
     videoRef,
     activeAngle,
     isOpen && Boolean(stream),
     {
-      modelUrl: FACE_REGISTRATION_SCRFD_500M_ENABLED
-        ? '/models/scrfd/scrfd_500m_bnkps.onnx'
-        : '/models/scrfd/scrfd_2.5g_bnkps.onnx',
+      modelUrl: '/models/scrfd/scrfd_500m_bnkps.onnx',
     }
   );
 
@@ -94,7 +99,13 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
   const refreshPreviewRef = useRef<() => Promise<RegistrationCapturePreview | null>>(
     async () => null
   );
-  const maxPreviewAgeMs = Math.max(1500, averageDetectionMs * 2);
+  const maxPreviewAgeMs = Math.max(4000, averageDetectionMs * 3);
+  const yawSmootherRef = useRef(new PoseSmoother(5));
+  const rollSmootherRef = useRef(new PoseSmoother(5));
+  const poseHysteresisRef = useRef(new PoseHysteresis(2));
+  const lastReadyAtRef = useRef<number | null>(null);
+  const smoothedPoseReadyRef = useRef(false);
+  const readinessDiagnosticsRef = useRef(new ReadinessDiagnostics());
   const livePoseCheck = previewStatus?.poseCheck ?? null;
   const meanBrightness = previewStatus?.quality?.meanBrightness ?? null;
   const qualityGuidance = previewStatus?.quality
@@ -103,16 +114,18 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
   const previewIsFresh = Boolean(
     capturePreviewRef.current &&
     capturePreviewRef.current.angle === activeAngle &&
-    getRegistrationPreviewAgeMs(capturePreviewRef.current) <= maxPreviewAgeMs + 1000
+    getRegistrationPreviewAgeMs(capturePreviewRef.current) <= maxPreviewAgeMs
   );
-  const captureWillRefresh = Boolean(
-    capturePreviewRef.current &&
-    getRegistrationPreviewAgeMs(capturePreviewRef.current) > maxPreviewAgeMs
-  );
-  const isPoseReady = previewIsFresh && (
-    !FACE_REGISTRATION_POSE_CHECK_ENABLED ||
-    Boolean(livePoseCheck?.accepted && previewStatus?.quality && !qualityGuidance)
-  );
+  const captureWillRefresh = !previewIsFresh;
+  const now = performance.now();
+  const withinGrace = lastReadyAtRef.current !== null && now - lastReadyAtRef.current < 1500;
+  const poseReady = FACE_REGISTRATION_POSE_CHECK_ENABLED
+    ? (smoothedPoseReadyRef.current || withinGrace)
+    : true;
+  const isPoseReady = previewIsFresh && poseReady;
+  // Capture button is clickable anytime validation isn't running.
+  // Pose/face/centering are shown as guidance but do not block capture.
+  const isCaptureReady = consentConfirmed && !isValidatingCapture;
   const captureBlockReason = !consentConfirmed
     ? 'Confirm guardian consent before capturing.'
     : !isFaceDetected
@@ -127,12 +140,6 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
                 ? livePoseCheck.guidance
                 : 'Waiting for pose and image-quality checks.')
           : null;
-  const isCaptureReady =
-    consentConfirmed &&
-    isFaceDetected &&
-    (currentStep !== 'front' || isCentered) &&
-    isPoseReady &&
-    !isValidatingCapture;
 
   // Start camera when modal opens, stop when closes
   useEffect(() => {
@@ -142,6 +149,7 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
       resetSession();
       resetError();
       startCamera();
+      void warmUpFaceNetModels().catch(() => {});
     } else {
       stopCamera();
     }
@@ -159,7 +167,22 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
       throw new Error('Could not initialize the registration capture canvas.');
     }
 
+    let cancelled = false;
+    let sampleInFlight = false;
+    let sampleTimer: number | null = null;
+    let lastSampledDetectionAt: number | null = null;
+
+    const scheduleSample = (delay: number) => {
+      if (cancelled) return;
+      if (sampleTimer) window.clearTimeout(sampleTimer);
+      sampleTimer = window.setTimeout(() => {
+        sampleTimer = null;
+        void runSample();
+      }, delay);
+    };
+
     const samplePreview = async (forceFresh = false): Promise<RegistrationCapturePreview | null> => {
+      if (cancelled) return null;
       if (capturePausedRef.current && !forceFresh) return null;
       const video = videoRef.current;
       if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
@@ -174,6 +197,12 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
         });
         return null;
       }
+      const detectionResultAt = box.detectionResultAt ?? null;
+      if (!forceFresh && detectionResultAt !== null && detectionResultAt === lastSampledDetectionAt) {
+        return capturePreviewRef.current?.angle === activeAngle ? capturePreviewRef.current : null;
+      }
+      lastSampledDetectionAt = detectionResultAt;
+
       const poseStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
       const poseCheck = FACE_REGISTRATION_POSE_CHECK_ENABLED
         ? checkRegistrationPose(activeAngle, box)
@@ -229,6 +258,47 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
           brightnessMs,
           sharpnessMs,
         };
+        // --- Step 1: yaw/roll smoothing, hysteresis, readiness diagnostics ---
+        const now = performance.now();
+        const pose = poseCheck.pose;
+        if (pose) {
+          yawSmootherRef.current.add(pose.yawDeg, pose.rollDeg);
+          rollSmootherRef.current.add(pose.rollDeg, pose.yawDeg);
+        }
+        const smoothed = yawSmootherRef.current.getMedian();
+        const smoothedRoll = rollSmootherRef.current.getMedian();
+        let smoothedPoseReady = false;
+        if (smoothed && smoothedRoll && pose) {
+          const yawInRange = isYawInRange(activeAngle, smoothed.yaw);
+          const rollInRange = Math.abs(smoothedRoll.roll) <= REGISTRATION_MAX_ROLL_DEG;
+          const normalInRange = yawInRange && rollInRange;
+          const yawMarginOut = isYawOutOfRangeByMargin(activeAngle, smoothed.yaw, 5);
+          const rollMarginOut = Math.abs(smoothedRoll.roll) > REGISTRATION_MAX_ROLL_DEG + 5;
+          const marginOutOfRange = yawMarginOut || rollMarginOut;
+          smoothedPoseReady = poseHysteresisRef.current.update(normalInRange, marginOutOfRange).ready;
+          if (smoothedPoseReady) {
+            lastReadyAtRef.current = now;
+          }
+        }
+        smoothedPoseReadyRef.current = smoothedPoseReady;
+        const previewAge = getRegistrationPreviewAgeMs(sample);
+        readinessDiagnosticsRef.current.record({
+          faceSizePx: box ? Math.min(box.width, box.height) : null,
+          detectorScore: box?.score ?? null,
+          sharpness: quality?.sharpness ?? null,
+          brightness: quality?.meanBrightness ?? null,
+          yawDeg: pose?.yawDeg ?? null,
+          previewAgeMs: previewAge,
+          consent: consentConfirmed,
+          poseAccepted: poseCheck.accepted,
+        });
+        if (readinessDiagnosticsRef.current.shouldEmit(10_000)) {
+          console.info(
+            '[FaceRegistration] Readiness diagnostics (10-second window)',
+            readinessDiagnosticsRef.current.emit(10_000)
+          );
+        }
+        // --- end Step 1 ---
         const qualityError = quality ? imageQualityGuidance(quality) : null;
         if (!poseCheck.accepted || qualityError) {
           setPreviewStatus({ poseCheck, quality });
@@ -245,11 +315,22 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
       }
     };
 
-    refreshPreviewRef.current = () => samplePreview(true);
-    void samplePreview();
-    const interval = window.setInterval(() => void samplePreview(), 250);
+    const runSample = async (forceFresh = false): Promise<RegistrationCapturePreview | null> => {
+      if (cancelled || sampleInFlight) return null;
+      sampleInFlight = true;
+      try {
+        return await samplePreview(forceFresh);
+      } finally {
+        sampleInFlight = false;
+        if (!cancelled && !forceFresh) scheduleSample(300);
+      }
+    };
+
+    refreshPreviewRef.current = () => runSample(true);
+    void runSample();
     return () => {
-      window.clearInterval(interval);
+      cancelled = true;
+      if (sampleTimer) window.clearTimeout(sampleTimer);
       refreshPreviewRef.current = async () => null;
       capturePreviewRef.current = null;
     };
@@ -274,6 +355,7 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
 
   const handleCaptureFrame = async () => {
     capturePausedRef.current = true;
+    pauseDetection();
     try {
       await captureCurrentAngle(
         capturePreviewRef.current,
@@ -282,40 +364,39 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
       );
     } finally {
       capturePausedRef.current = false;
+      resumeDetection();
     }
   };
 
-  const handleSubmit = async () => {
-    if (!student) return;
+   const handleSubmit = async () => {
+     if (!student) return;
+     pauseDetection();
+     const framesArray: { angle: CaptureAngle; blob: Blob; descriptor?: number[] }[] = [];
+     if (capturedFrames.front) framesArray.push({ angle: 'front', blob: capturedFrames.front.blob, descriptor: capturedFrames.front.descriptor });
+     if (capturedFrames.left)  framesArray.push({ angle: 'left',  blob: capturedFrames.left.blob,  descriptor: capturedFrames.left.descriptor });
+     if (capturedFrames.right) framesArray.push({ angle: 'right', blob: capturedFrames.right.blob, descriptor: capturedFrames.right.descriptor });
 
-    const framesArray: { angle: CaptureAngle; blob: Blob }[] = [];
-    if (capturedFrames.front) framesArray.push({ angle: 'front', blob: capturedFrames.front.blob });
-    if (capturedFrames.left)  framesArray.push({ angle: 'left',  blob: capturedFrames.left.blob });
-    if (capturedFrames.right) framesArray.push({ angle: 'right', blob: capturedFrames.right.blob });
-    const faceDescriptors = framesArray.map(frame => capturedFrames[frame.angle]?.descriptor);
+     try {
+       const res = await submit({
+         studentId: student.id,
+         sectionId: student.sectionId,
+         frames: framesArray as any,
+         consentConfirmed,
+       });
 
-    try {
-      const res = await submit({
-        studentId: student.id,
-        sectionId: student.sectionId,
-        frames: framesArray,
-        consentConfirmed,
-        faceDescriptors: faceDescriptors.every((descriptor): descriptor is number[] => Boolean(descriptor))
-          ? faceDescriptors
-          : undefined,
-      });
-
-      if (res.success) {
-        stopCamera();
-        onSuccess(student.id);
-        handleClose();
-      }
-    } catch (e: any) {
-      if (!submitError && e?.message) {
-        console.warn('[FaceRegistration]', e.message);
-      }
-    }
-  };
+       if (res.success) {
+         stopCamera();
+         onSuccess(student.id);
+         handleClose();
+       }
+     } catch (e: any) {
+       if (!submitError && e?.message) {
+         console.warn('[FaceRegistration]', e.message);
+       }
+     } finally {
+       resumeDetection();
+     }
+   };
 
   if (!isOpen || !student) return null;
 
@@ -400,8 +481,8 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
             disabled={isValidatingCapture}
           />
 
-          {/* Liveness Step Banner */}
-          <LivenessStepBanner
+          {/* Capture angle guidance */}
+          <PoseStepBanner
             currentStep={currentStep}
             studentName={student.name}
           />
@@ -445,9 +526,6 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
                 Capture minimums: face 120px, detector score 0.60, sharpness 50, brightness 45/255;
                 descriptor separation &gt;0.08.
               </div>}
-              {FACE_REGISTRATION_POSE_CHECK_ENABLED && <div className="text-[10px] text-amber-700 dark:text-amber-300">
-                Pose guidance is not an anti-spoof liveness test.
-              </div>}
             </div>
           )}
 
@@ -481,11 +559,7 @@ export const FaceCaptureModal: React.FC<FaceCaptureModalProps> = ({
           <CaptureControls
             currentStep={currentStep}
             consentConfirmed={consentConfirmed}
-            isFaceDetected={isFaceDetected}
-            isCentered={isCentered}
             isAllCaptured={isAllCaptured}
-            hasAllDescriptors={hasAllDescriptors}
-            isPoseReady={isPoseReady}
             isSubmitting={isSubmitting}
             isValidatingCapture={isValidatingCapture}
             captureProgress={captureProgress}

@@ -1,17 +1,9 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { CaptureAngle, CapturedFrame } from '../types';
-import {
-  FACE_DESCRIPTOR_EXTRACTION_FAILURE_MESSAGES,
-  type FaceDescriptorExtractionPass,
-  extractDescriptorsFromBlobsWithDiagnostics,
-} from '@/features/attendance/lib/faceNetEngine';
+import { extractDescriptorsFromBlobsWithDiagnostics } from '@/features/attendance/lib/faceNetEngine';
 import { FACE_DIAGNOSTICS_ENABLED } from '@/features/attendance/lib/faceOptimizationFlags';
 import {
-  FACE_REGISTRATION_POSE_CHECK_ENABLED,
-  getMinimumPoseDescriptorDistance,
   getRegistrationPreviewAgeMs,
-  imageQualityGuidance,
-  REGISTRATION_MIN_POSE_DESCRIPTOR_DISTANCE,
   type RegistrationCapturePreview,
 } from '../lib/registrationChecks';
 
@@ -78,14 +70,13 @@ export function useFaceCaptureSession(): UseFaceCaptureSessionReturn {
       if (FACE_DIAGNOSTICS_ENABLED) {
         console.info(
           `[FaceRegistration] Capture timing angle=${currentStep} totalCaptureMs=0.0 ` +
-          'exitReason=invalid_capture_step phases=[] descriptorPasses=[none]'
+          'exitReason=invalid_capture_step phases=[]'
         );
       }
       return;
     }
     const angle = currentStep as CaptureAngle;
     const captureStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
-    const descriptorPasses: FaceDescriptorExtractionPass[] = [];
     let exitReason = 'accepted';
     let preview = initialPreview;
     const timings = {
@@ -95,8 +86,6 @@ export function useFaceCaptureSession(): UseFaceCaptureSessionReturn {
       sharpnessMs: preview?.sharpnessMs ?? 0,
       brightnessMs: preview?.brightnessMs ?? 0,
       blobEncodingMs: 0,
-      descriptorExtractionMs: 0,
-      descriptorSeparationMs: 0,
       stateUpdateMs: 0,
       freshDetectionMs: 0,
     };
@@ -106,14 +95,9 @@ export function useFaceCaptureSession(): UseFaceCaptureSessionReturn {
       const phases = Object.entries(timings)
         .map(([name, durationMs]) => `${name}=${durationMs.toFixed(1)}ms`)
         .join(' ');
-      const passes = descriptorPasses.length
-        ? descriptorPasses.map(pass =>
-          `${pass.step}/${pass.detector}:${pass.result}${pass.failure ? `(${pass.failure})` : ''}=${pass.durationMs.toFixed(1)}ms`
-        ).join(',')
-        : 'none';
       console.info(
         `[FaceRegistration] Capture timing angle=${angle} totalCaptureMs=${totalMs.toFixed(1)} ` +
-        `exitReason=${reason} phases=[${phases}] descriptorPasses=[${passes}]`
+        `exitReason=${reason} phases=[${phases}]`
       );
     };
 
@@ -138,45 +122,41 @@ export function useFaceCaptureSession(): UseFaceCaptureSessionReturn {
 
     try {
       await yieldToMain();
-      if (!preview || preview.angle !== angle ||
-        getRegistrationPreviewAgeMs(preview) > maxPreviewAgeMs) {
-        setCaptureProgress('Checking current frame...');
-        const freshDetectionStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
-        preview = await refreshPreview();
-        timings.freshDetectionMs = FACE_DIAGNOSTICS_ENABLED
-          ? performance.now() - freshDetectionStartedAt
-          : 0;
-      }
-      if (!preview || preview.angle !== angle ||
-        getRegistrationPreviewAgeMs(preview) > maxPreviewAgeMs) {
-        exitReason = 'fresh_detection_failed';
-        setCaptureErrors(prev => ({
-          ...prev,
-          [angle]: 'Could not get a fresh face detection. Keep your face visible and try again.',
-        }));
-        return;
-      }
-      const checkedPreview = preview;
-      if (FACE_REGISTRATION_POSE_CHECK_ENABLED) {
-        if (!checkedPreview.poseCheck.accepted) {
-          exitReason = 'failed_check';
-          setCaptureErrors(prev => ({ ...prev, [angle]: checkedPreview.poseCheck.guidance }));
-          return;
-        }
-        setCaptureProgress('Checking image...');
-        await yieldToMain();
-        const qualityError = checkedPreview.quality
-          ? imageQualityGuidance(checkedPreview.quality)
-          : 'Hold still and try again.';
-        if (qualityError) {
-          exitReason = 'failed_check';
-          setCaptureErrors(prev => ({ ...prev, [angle]: qualityError }));
-          return;
-        }
-      }
+      // Use the latest available preview for this angle. Pose/quality are guidance only;
+      // descriptor extraction and validation happen at submit time.
+       let checkedPreview = preview;
+       const initialStale = !checkedPreview || checkedPreview.angle !== angle || getRegistrationPreviewAgeMs(checkedPreview) > maxPreviewAgeMs;
+       if (initialStale) {
+         setCaptureProgress('Checking current frame...');
+         const freshDetectionStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
+         const refreshed = await refreshPreview();
+         timings.freshDetectionMs = FACE_DIAGNOSTICS_ENABLED
+           ? performance.now() - freshDetectionStartedAt
+           : 0;
+         if (refreshed?.angle === angle) {
+           checkedPreview = refreshed;
+         }
+       }
+       if (!checkedPreview || (initialStale && getRegistrationPreviewAgeMs(checkedPreview) > maxPreviewAgeMs)) {
+         exitReason = 'fresh_detection_failed';
+         setCaptureErrors(prev => ({
+           ...prev,
+           [angle]: 'Could not get a fresh face detection. Keep your face visible and try again.',
+         }));
+         return;
+       }
 
-      setCaptureProgress('Reading face...');
+       if (!checkedPreview.poseCheck.accepted) {
+         exitReason = 'pose_rejected';
+         setCaptureErrors(prev => ({
+           ...prev,
+           [angle]: checkedPreview.poseCheck.guidance || 'Pose not accepted.',
+         }));
+         return;
+       }
+       setCaptureProgress('Encoding capture...');
       await yieldToMain();
+      // Encode the checked canvas to a blob for storage. Descriptor extraction is deferred to submit time.
       const encodeStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
       const blob = await new Promise<Blob>((resolve, reject) => {
         checkedPreview.canvas.toBlob(
@@ -188,20 +168,6 @@ export function useFaceCaptureSession(): UseFaceCaptureSessionReturn {
       timings.blobEncodingMs = FACE_DIAGNOSTICS_ENABLED
         ? performance.now() - encodeStartedAt
         : 0;
-      const extractionStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
-      const [attempt] = await extractDescriptorsFromBlobsWithDiagnostics([blob], {
-        maxPasses: 2,
-        onPassStart: async step => {
-          setCaptureProgress(step === 'initial' ? 'Reading face (first pass)...' : 'Reading face (retry)...');
-          await yieldToMain();
-        },
-        onPassComplete: FACE_DIAGNOSTICS_ENABLED
-          ? pass => descriptorPasses.push(pass)
-          : undefined,
-      });
-      timings.descriptorExtractionMs = FACE_DIAGNOSTICS_ENABLED
-        ? performance.now() - extractionStartedAt
-        : 0;
       if (captureAttempt !== captureAttemptRef.current) {
         exitReason = 'capture_cancelled';
         setCaptureErrors(prev => ({
@@ -210,61 +176,71 @@ export function useFaceCaptureSession(): UseFaceCaptureSessionReturn {
         }));
         return;
       }
-      if (!attempt?.descriptor) {
-        exitReason = 'missing_descriptor';
-        const failure = attempt?.failure ?? 'inference_failed';
-        const guidance: Record<typeof failure, string> = {
-          no_face_detected: 'Keep your face centered and try again.',
-          inconsistent_landmarks: 'Adjust your position and try again.',
-          below_minimum_face_size: 'Move closer to the camera.',
-          below_detection_confidence: 'Hold still and try again.',
-          inference_failed: 'Face analysis failed. Retry this capture.',
-        };
-        const detail = FACE_DESCRIPTOR_EXTRACTION_FAILURE_MESSAGES[failure];
+      if (!blob) {
+        exitReason = 'missing_blob';
         setCaptureErrors(prev => ({
           ...prev,
-          [angle]: `${guidance[failure]} Hold still and try again. (${detail})`,
+          [angle]: 'Could not encode the captured image. Retry this capture.',
         }));
         return;
       }
 
-      setCaptureProgress('Checking descriptor separation...');
+      setCaptureProgress('Saving capture...');
       await yieldToMain();
-      const separationStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
-      const existingDescriptors = (['front', 'left', 'right'] as const)
-        .flatMap(existingAngle => {
-          if (existingAngle === angle) return [];
-          const descriptor = capturedFramesRef.current[existingAngle]?.descriptor;
-          return descriptor ? [descriptor] : [];
-        });
-      const allDescriptors = [...existingDescriptors, Array.from(attempt.descriptor)];
-      const minimumDistance = getMinimumPoseDescriptorDistance(allDescriptors);
-      timings.descriptorSeparationMs = FACE_DIAGNOSTICS_ENABLED
-        ? performance.now() - separationStartedAt
-        : 0;
-      if (FACE_REGISTRATION_POSE_CHECK_ENABLED &&
-        minimumDistance <= REGISTRATION_MIN_POSE_DESCRIPTOR_DISTANCE) {
-        exitReason = 'failed_check';
-        setCaptureErrors(prev => ({
-          ...prev,
-          [angle]: 'This view is too similar to a previous capture. Turn slightly and try again.',
-        }));
+      const stateUpdateStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
+      const previewUrl = URL.createObjectURL(blob);
+      // Extract descriptor at capture time (keeps submit fast and validates immediately).
+      setCaptureProgress('Analyzing face...');
+      await yieldToMain();
+      const extractionStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
+      const attempts = await extractDescriptorsFromBlobsWithDiagnostics(
+        [blob],
+        { maxPasses: 2 }
+      );
+      timings.blobEncodingMs = FACE_DIAGNOSTICS_ENABLED
+        ? performance.now() - extractionStartedAt
+        : timings.blobEncodingMs;
+      const attempt = attempts[0];
+      if (!attempt?.descriptor) {
+        exitReason = 'descriptor_extraction_failed';
+        const failure = attempt?.failure ?? 'inference_failed';
+        const message = failure === 'below_detection_confidence'
+          ? 'Face detection confidence was too low. Hold still and try again.'
+          : failure === 'no_face_detected'
+            ? 'No face detected. Keep your full face visible.'
+            : 'Face analysis could not complete. Retry this capture.';
+        setCaptureErrors(prev => ({ ...prev, [angle]: message }));
         return;
       }
-
-      const previewUrl = URL.createObjectURL(blob);
+      const descriptor = Array.from(attempt.descriptor);
+      // Reject descriptors too similar to a prior pose capture.
+      const priorDescriptors = Object.values(capturedFramesRef.current)
+        .filter(f => f?.descriptor)
+        .map(f => f!.descriptor!);
+      if (priorDescriptors.length > 0) {
+        const all = [...priorDescriptors, descriptor];
+        const { getMinimumPoseDescriptorDistance } = await import('../lib/registrationChecks');
+        const minDist = getMinimumPoseDescriptorDistance(all);
+        if (minDist <= 0.08) {
+          exitReason = 'descriptor_too_similar';
+          setCaptureErrors(prev => ({
+            ...prev,
+            [angle]: 'Pose descriptor is too similar to a previous capture. Retake with a different angle.',
+          }));
+          return;
+        }
+      }
       const newFrame: CapturedFrame = {
         id: `frame-${angle}-${Date.now()}`,
         angle,
         blob,
-        descriptor: Array.from(attempt.descriptor),
+        descriptor,
         previewUrl,
         capturedAt: new Date().toISOString(),
       };
 
       setCaptureProgress('Saving capture...');
       await yieldToMain();
-      const stateUpdateStartedAt = FACE_DIAGNOSTICS_ENABLED ? performance.now() : 0;
       setCapturedFrames(prev => {
         if (prev[angle]?.previewUrl) {
           URL.revokeObjectURL(prev[angle]!.previewUrl);

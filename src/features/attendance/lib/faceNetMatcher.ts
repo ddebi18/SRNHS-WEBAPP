@@ -1,25 +1,25 @@
 /**
  * FaceNet 128D matching helpers.
- * Standards aligned with TESDA BSRS (MegaMatcher Face Engine) recommendations:
- * - High-accuracy distance threshold (0.43 max Euclidean distance)
+ * - Face match distance threshold (0.43 max Euclidean distance)
  * - Ambiguity margin (0.10) to prevent false name mismatches
  * - Duplicate rejection and sliding 2-of-4 scan confirmation
  */
 
 export {
-  TESDA_MIN_IOD_PX,
-  TESDA_RECOMMENDED_IOD_PX,
-  TESDA_LIVENESS_MIN_IOD_PX,
-  TESDA_LIVENESS_OPTIMAL_IOD_PX,
-  TESDA_MAX_ROLL_DEG,
-  TESDA_MAX_PITCH_DEG,
-  TESDA_MAX_YAW_DEG,
-  evaluateTesdaQuality,
-  computeNativeIOD,
+  MINIMUM_EYE_DISTANCE_PX,
+  RECOMMENDED_EYE_DISTANCE_PX,
+  MINIMUM_FACE_SIZE_EYE_DISTANCE_PX,
+  OPTIMAL_FACE_SIZE_EYE_DISTANCE_PX,
+  MAX_FACE_ROLL_DEG,
+  MAX_FACE_PITCH_DEG,
+  MAX_FACE_YAW_DEG,
+  MULTI_VIEW_MAX_FACE_PITCH_DEG,
+  evaluateFaceGeometryQuality,
+  computeEyeDistancePx,
   computeHeadPose,
-  type TesdaQualityResult,
-  type TesdaQualityOptions,
-} from './tesdaQualityEngine';
+  type FaceGeometryQualityResult,
+  type FaceGeometryQualityOptions,
+} from './faceGeometryQuality';
 
 export const FACENET_DISTANCE_THRESHOLD = 0.43;
 export const FACENET_AMBIGUITY_MARGIN = 0.10;

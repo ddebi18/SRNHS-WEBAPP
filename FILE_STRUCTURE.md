@@ -204,8 +204,9 @@ SRNHS-WEBAPP/
     │   │   │   ├── faceRecognitionFallback.ts # Graceful fallback when ONNX/WASM fails
     │   │   │   ├── faceScanLock.ts         # Concurrency guard during face recognition
     │   │   │   ├── faceTracking.ts         # Motion-predicted one-to-one face track assignment
+    │   │   │   ├── faceDecoupledOverlay.ts # Optional detector-first boxes with bounded prediction
     │   │   │   ├── recognitionStatus.ts    # Biometric match status definitions
-    │   │   │   └── tesdaQualityEngine.ts   # Image illumination and clarity scoring
+    │   │   │   └── faceGeometryQuality.ts  # Eye distance and face pose measurements
     │   │   └── services/
     │   │       ├── RecognitionAdapter.ts   # Abstract recognition data adapter interface
     │   │       ├── SupabaseRecognitionAdapter.ts # Production Supabase Realtime adapter
@@ -229,7 +230,7 @@ SRNHS-WEBAPP/
     │   │       ├── CapturedFrameThumbnails.tsx # Captured angle previews
     │   │       ├── ConsentConfirmCheckbox.tsx # RA 10173 Data Privacy consent check
     │   │       ├── FaceCaptureModal.tsx    # Full-screen guided biometric modal
-    │   │       ├── LivenessStepBanner.tsx  # Interactive posture guidance banner
+    │   │       ├── PoseStepBanner.tsx      # Capture angle guidance and spoof-check disclaimer
     │   │       ├── SectionRosterEnrollment.tsx # Section-based batch enrolment view
     │   │       ├── StudentRosterRow.tsx    # Individual student enrolment status row
     │   │       └── ViewRegisteredFaceModal.tsx # Inspection modal for enrolled portraits

@@ -6,11 +6,7 @@ import { cn } from '@/lib/utils';
 interface CaptureControlsProps {
   currentStep: SessionStep;
   consentConfirmed: boolean;
-  isFaceDetected: boolean;
-  isCentered: boolean;
   isAllCaptured: boolean;
-  hasAllDescriptors: boolean;
-  isPoseReady: boolean;
   isSubmitting: boolean;
   isValidatingCapture: boolean;
   captureProgress: string | null;
@@ -22,11 +18,7 @@ interface CaptureControlsProps {
 export const CaptureControls: React.FC<CaptureControlsProps> = ({
   currentStep,
   consentConfirmed,
-  isFaceDetected,
-  isCentered: _isCentered,
   isAllCaptured,
-  hasAllDescriptors,
-  isPoseReady,
   isSubmitting,
   isValidatingCapture,
   captureProgress,
@@ -34,9 +26,9 @@ export const CaptureControls: React.FC<CaptureControlsProps> = ({
   onSubmit,
   onCancel,
 }) => {
-  const needsCenteredFace = currentStep === 'front';
-  const isCaptureDisabled = !consentConfirmed || !isFaceDetected || (needsCenteredFace && !_isCentered) ||
-    !isPoseReady || isValidatingCapture;
+  // Capture button is clickable anytime validation isn't running.
+  // Pose/face/centering are shown as guidance but do not block capture.
+  const isCaptureDisabled = !consentConfirmed || isValidatingCapture;
 
   return (
     <div className="flex items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
@@ -71,11 +63,11 @@ export const CaptureControls: React.FC<CaptureControlsProps> = ({
           <button
             type="button"
             onClick={onSubmit}
-            disabled={!isAllCaptured || !hasAllDescriptors || !consentConfirmed || isSubmitting}
+            disabled={!isAllCaptured || !consentConfirmed || isSubmitting}
             className={cn(
               'px-6 py-2.5 rounded-xl text-xs font-black flex items-center gap-2 shadow-md transition-all cursor-pointer',
-              !isAllCaptured || !hasAllDescriptors || !consentConfirmed || isSubmitting
-                ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed'
+              !isAllCaptured || !consentConfirmed || isSubmitting
+                ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 dark:text-slate-600 cursor-not-allowed border border-transparent'
                 : 'bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white hover:brightness-110 active:scale-95 shadow-md shadow-emerald-900/20'
             )}
           >
