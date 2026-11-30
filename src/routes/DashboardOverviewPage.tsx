@@ -176,7 +176,7 @@ export const DashboardOverviewPage: React.FC = () => {
                 <h3 className="font-heading text-sm font-bold text-slate-900 dark:text-emerald-50">Latest Turnstile Scan</h3>
               </div>
               <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50">
-                Verified Match
+                {latestScan?.status === 'matched' ? 'Verified Match' : latestScan?.status === 'ambiguous' ? 'Ambiguous Match' : latestScan?.status === 'unidentified' ? 'Unidentified' : 'Scan'}
               </span>
             </div>
 
@@ -227,9 +227,19 @@ export const DashboardOverviewPage: React.FC = () => {
                       {new Date(latestScan.captured_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                     </span>
 
-                    <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-md border border-emerald-100 dark:border-emerald-900/60">
-                      SMS Sent
-                    </span>
+                    {latestScan?.status === 'matched' && (latestScan?.event_type === 'entry' || latestScan?.event_type === 'exit') ? (
+                      <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-md border border-emerald-100 dark:border-emerald-900/60">
+                        SMS Sent
+                      </span>
+                    ) : latestScan?.status === 'ambiguous' ? (
+                      <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-md border border-amber-100 dark:border-amber-900/60">
+                        No SMS — Ambiguous
+                      </span>
+                    ) : latestScan?.status === 'unidentified' ? (
+                      <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-2 py-0.5 rounded-md border border-rose-100 dark:border-rose-900/60">
+                        No SMS — Unidentified
+                      </span>
+                    ) : null}
                   </div>
                 </div>
               </div>
@@ -265,7 +275,7 @@ export const DashboardOverviewPage: React.FC = () => {
                   No scan events recorded today. Gate turnstiles are ready.
                 </div>
               ) : (
-                recentEvents.slice(0, 5).map(evt => (
+                validEvents.slice(0, 5).map(evt => (
                   <div
                     key={evt.id}
                     className="py-2.5 px-2 flex items-center justify-between gap-3 hover:bg-emerald-50/50 dark:hover:bg-[#0E2A1E] rounded-xl transition-colors"
