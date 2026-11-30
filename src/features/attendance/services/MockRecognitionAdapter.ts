@@ -209,6 +209,15 @@ class MockRecognitionAdapterImpl implements RecognitionAdapter {
     return this.simulateScan(eventData);
   }
 
+  /** Remove a single event by ID from local storage and notify listeners. */
+  async deleteRecognitionEvent(eventId: string): Promise<void> {
+    this.events = this.events.filter(e => e.id !== eventId);
+    saveStoredEvents(this.events);
+    // Notify listeners so UI can react (e.g. re-render without the deleted row).
+    const deleted = { id: eventId, deleted: true } as unknown as RecognitionEvent;
+    this.notifyListeners(deleted);
+  }
+
   private notifyListeners(event: RecognitionEvent) {
     this.listeners.forEach(cb => {
       try {

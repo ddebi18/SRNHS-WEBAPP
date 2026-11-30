@@ -280,6 +280,39 @@ class SupabaseRecognitionAdapterImpl implements RecognitionAdapter {
     return localEvent ?? this.cloudEventFromInsert(eventData, insertedRows?.id);
   }
 
+  /** Delete a single recognition event by ID (e.g. an ambiguous/unidentified security record). */
+  async deleteRecognitionEvent(eventId: string): Promise<void> {
+    let supabaseErr: Error | null = null;
+    if (supabase) {
+      try {
+        const { error } = await supabase
+          .from('recognition_events')
+          .delete()
+          .eq('id', eventId);
+        if (error) {
+          supabaseErr = new Error(error.message);
+          console.warn('[Supabase] deleteRecognitionEvent note:', error.message);
+        } else {
+          console.log('[Supabase] ✓ Recognition event deleted from cloud:', eventId);
+        }
+      } catch (err) {
+        supabaseErr = err instanceof Error ? err : new Error(String(err));
+        console.warn('[Supabase] deleteRecognitionException:', supabaseErr.message);
+      }
+    }
+
+    // Also remove from local mock adapter so localStorage is updated.
+    try {
+      await mockRecognitionAdapter.deleteRecognitionEvent(eventId);
+    } catch {
+      // Local delete failure is non-fatal; cloud attempt already reported.
+    }
+
+    if (supabaseErr) {
+      throw supabaseErr;
+    }
+  }
+
   /** Build a RecognitionEvent mirroring what Supabase cloud wrote, for security events
    * where the local mock write was skipped (to avoid duplicate Gate Log rows).
    *

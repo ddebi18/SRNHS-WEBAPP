@@ -25,12 +25,33 @@ export const LiveGateLog: React.FC = () => {
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [selectedSecurityEvent, setSelectedSecurityEvent] = useState<RecognitionEvent | null>(null);
   const [unknownTabActive, setUnknownTabActive] = useState(false);
+  const [deletingEventId, setDeletingEventId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const loadEvents = async () => {
     setIsLoading(true);
     const data = await supabaseRecognitionAdapter.getEvents();
     setEvents(data);
     setIsLoading(false);
+  };
+
+  /** Delete a single security event record (unidentified/ambiguous) from the Gate Log. */
+  const handleDeleteSecurityEvent = async (eventId: string) => {
+    setDeleteError(null);
+    setDeletingEventId(eventId);
+    try {
+      await supabaseRecognitionAdapter.deleteRecognitionEvent(eventId);
+      // Remove optimistically from local state so the UI updates immediately.
+      setEvents(prev => prev.filter(e => e.id !== eventId));
+      if (selectedSecurityEvent?.id === eventId) {
+        setSelectedSecurityEvent(null);
+      }
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Failed to delete record.');
+      console.error('[GateLog] deleteRecognitionEvent failed:', err);
+    } finally {
+      setDeletingEventId(null);
+    }
   };
 
   useEffect(() => {
@@ -355,6 +376,12 @@ export const LiveGateLog: React.FC = () => {
       >
         {selectedSecurityEvent && (
           <div className="space-y-5">
+            {deleteError && (
+              <div className="flex items-start gap-1.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200/60 dark:border-rose-800/40 text-xs text-rose-700 dark:text-rose-300">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{deleteError}</span>
+              </div>
+            )}
             {/* Top overview card */}
             <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/60">
               {selectedSecurityEvent.captured_image_url ? (
@@ -469,7 +496,18 @@ export const LiveGateLog: React.FC = () => {
             </div>
 
             {/* Footer action */}
-            <div className="flex justify-end pt-2">
+            <div className="flex justify-end pt-2 gap-2">
+              {selectedSecurityEvent && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteSecurityEvent(selectedSecurityEvent.id)}
+                  disabled={deletingEventId === selectedSecurityEvent.id}
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-100 dark:bg-rose-900/30 text-rose-600 dark:text-rose-400 hover:bg-rose-200 dark:hover:bg-rose-800/50 transition-colors"
+                  title="Delete this record"
+                >
+                  {deletingEventId === selectedSecurityEvent.id ? 'Deleting…' : <Trash2 className="w-3.5 h-3.5" />}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSelectedSecurityEvent(null)}

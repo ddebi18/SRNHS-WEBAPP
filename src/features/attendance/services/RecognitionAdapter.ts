@@ -32,4 +32,10 @@ export interface RecognitionAdapter {
     candidate_student_ids?: RecognitionEvent['candidate_student_ids'];
     captured_image_path?: string | null;
   }): Promise<RecognitionEvent>;
+  /**
+   * Permanently deletes a single recognition event record by its ID.
+   * Intended for security events (unidentified/ambiguous) that an administrator
+   * wants removed from the Gate Log audit trail.
+   */
+  deleteRecognitionEvent(eventId: string): Promise<void>;
 }
