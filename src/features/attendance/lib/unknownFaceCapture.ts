@@ -9,6 +9,7 @@ export const UNKNOWN_POSSIBLE_MATCH_MAX = 0.55;
 export const UNKNOWN_RETENTION_DAYS = 30;
 export const UNKNOWN_MAX_ENTRIES = 200;
 export const UNKNOWN_CROP_MAX_DIM = 200;
+export const UNKNOWN_RELOG_MINUTES = 10;
 
 export interface UnknownFaceEntry {
   id: string;
@@ -224,6 +225,7 @@ async function persistUnknownFace(
 
   if (isSupabaseConfigured && supabase) {
     const path = `unknown-captures/${entry.cameraId}/${Date.now()}_${entry.id}.jpg`;
+    console.info(`[UnknownFace] Upload started for entry ${entry.id} to ${path}`);
     try {
       const { error } = await supabase.storage
         .from('unidentified-captures')
@@ -234,6 +236,7 @@ async function persistUnknownFace(
       }
       entry.cropPath = path;
       entry.source = 'supabase';
+      console.info(`[UnknownFace] Upload succeeded for entry ${entry.id}`);
       const loggedEvent = await supabaseRecognitionAdapter.logRecognitionEvent({
         student_id: null,
         student_name: entry.nearestStudentName ?? 'Unidentified Individual',
@@ -360,6 +363,9 @@ export class UnknownFaceCapture {
     if (this.recorded.has(trackId)) return;
 
     this.recorded.add(trackId);
+    console.info(
+      `[UnknownFace] Confirm threshold reached for track ${trackId} after ${st.count} scans (age ${ageMs}ms)`,
+    );
     this.confirmAndPersist({
       trackId,
       descriptor,
@@ -458,6 +464,7 @@ export class UnknownFaceCapture {
     nearestStudentName: string | null;
   }): Promise<void> {
     const now = new Date().toISOString();
+    const nowMs = Date.now();
 
     // Dedup against existing entries by descriptor distance.
     let closest: UnknownFaceEntry | null = null;
@@ -472,8 +479,20 @@ export class UnknownFaceCapture {
 
     if (closest) {
       // Repeat visitor: update counts, keep best crop (no re-upload).
+      console.info(
+        `[UnknownFace] Dedupe hit: track ${opts.trackId} matches existing entry ${closest.id} (distance ${closestDist.toFixed(4)}, threshold ${UNKNOWN_DEDUPE_DISTANCE})`,
+      );
+      const previousLastSeenAt = closest.lastSeenAt;
       closest.seenCount += 1;
       closest.lastSeenAt = now;
+
+      // Persist seenCount and lastSeenAt to IndexedDB so they survive reload.
+      void updateEntryInIdb(closest.id, {
+        seenCount: closest.seenCount,
+        lastSeenAt: closest.lastSeenAt,
+      });
+
+      // Update best distance / nearest student if this detection is closer.
       if (
         opts.bestDistance !== null &&
         (closest.bestDistance === null || opts.bestDistance < closest.bestDistance)
@@ -482,8 +501,26 @@ export class UnknownFaceCapture {
         closest.nearestStudentId = opts.nearestStudentId ?? closest.nearestStudentId;
         closest.nearestStudentName = opts.nearestStudentName ?? closest.nearestStudentName;
       }
+
+      // Log a new gate event if the previous one is older than UNKNOWN_RELOG_MINUTES.
+      const minutesSinceLastSeen =
+        (nowMs - new Date(previousLastSeenAt).getTime()) / 1000 / 60;
+      if (minutesSinceLastSeen >= UNKNOWN_RELOG_MINUTES) {
+        console.info(
+          `[UnknownFace] Returning visitor ${closest.id} after ${minutesSinceLastSeen.toFixed(1)} min (>= ${UNKNOWN_RELOG_MINUTES} min), logging new gate event`,
+        );
+        setTimeout(() => {
+          void persistUnknownFace(closest, opts.cropCanvas).catch((err) => {
+            console.warn('[UnknownFace] persistUnknownFace (relog) rejected:', err);
+          });
+        }, 0);
+      }
       return;
     }
+
+    console.info(
+      `[UnknownFace] Dedupe miss: track ${opts.trackId} created new entry (nearest distance ${closestDist.toFixed(4)}, threshold ${UNKNOWN_DEDUPE_DISTANCE})`,
+    );
 
     const entry: UnknownFaceEntry = {
       id: generateId(),

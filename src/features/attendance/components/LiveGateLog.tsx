@@ -541,6 +541,7 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
   const [selectedStudentLRN, setSelectedStudentLRN] = useState('');
   const [unknownCropUrl, setUnknownCropUrl] = useState<string | null>(null);
   const previousBlobUrlRef = useRef<string | null>(null);
+  const [cropUrlByEventId, setCropUrlByEventId] = useState<Record<string, string>>({});
 
   const unknownEvents = events.filter(
     e => e.status === 'unidentified' || e.status === 'ambiguous'
@@ -585,6 +586,26 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
       cancelled = true;
       if (previousBlobUrlRef.current) URL.revokeObjectURL(previousBlobUrlRef.current);
       previousBlobUrlRef.current = null;
+    };
+  }, [selectedEvent]);
+
+  // Load signed URLs for all visible unknown-face entries so the Gate Log row
+  // thumbnails use signed URLs instead of bare public URLs (private bucket).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const nextUrls: Record<string, string> = {};
+      for (const evt of visibleEvents) {
+        if (cancelled) return;
+        const entry = unknownFaceCapture.getEntryByEventId(evt.id);
+        if (!entry) continue;
+        const url = await unknownFaceCapture.getCropUrl(entry);
+        if (url && !cancelled) nextUrls[evt.id] = url;
+      }
+      if (!cancelled) setCropUrlByEventId(nextUrls);
+    })();
+    return () => {
+      cancelled = true;
     };
   }, [selectedEvent]);
 
@@ -675,6 +696,26 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
     return !dismissedIds.has(e.id) && entry?.status !== 'dismissed';
   });
 
+  // Load signed URLs for all visible unknown-face entries so the Gate Log row
+  // thumbnails use signed URLs instead of bare public URLs (private bucket).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const nextUrls: Record<string, string> = {};
+      for (const evt of visibleEvents) {
+        if (cancelled) return;
+        const entry = unknownFaceCapture.getEntryByEventId(evt.id);
+        if (!entry) continue;
+        const url = await unknownFaceCapture.getCropUrl(entry);
+        if (url && !cancelled) nextUrls[evt.id] = url;
+      }
+      if (!cancelled) setCropUrlByEventId(nextUrls);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleEvents]);
+
   if (visibleEvents.length === 0) {
     return (
       <div className="p-4 text-center text-slate-500 dark:text-slate-400 text-sm">
@@ -697,9 +738,9 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
         return (
           <div key={evt.id} className="flex items-center gap-3 p-3 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg">
             <div className="relative shrink-0">
-              {evt.captured_image_url ? (
+              {cropUrlByEventId[evt.id] ? (
                 <img
-                  src={evt.captured_image_url}
+                  src={cropUrlByEventId[evt.id]}
                   alt="Unknown face"
                   className="w-10 h-10 rounded-lg object-cover border border-slate-300 dark:border-slate-600"
                 />
