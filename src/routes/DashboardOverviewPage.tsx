@@ -229,7 +229,7 @@ export const DashboardOverviewPage: React.FC = () => {
 
                     {latestScan?.status === 'matched' && (latestScan?.event_type === 'entry' || latestScan?.event_type === 'exit') ? (
                       <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-md border border-emerald-100 dark:border-emerald-900/60">
-                        SMS Sent
+                        SMS queued
                       </span>
                     ) : latestScan?.status === 'ambiguous' ? (
                       <span className="text-[10px] font-semibold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-md border border-amber-100 dark:border-amber-900/60">

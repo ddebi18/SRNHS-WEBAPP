@@ -72,7 +72,7 @@ async function loadUnifiedStudents(sections: FRSection[]): Promise<Student[]> {
 }
 
 export const StudentManager: React.FC = () => {
-  const { isAdmin, user } = useRole();
+  const { isAdmin, isTeacher, user } = useRole();
   const [students, setStudents] = useState<Student[]>([]);
   const [violations, setViolations] = useState<StudentViolation[]>(INITIAL_VIOLATIONS);
   const [storedSections, setStoredSections] = useState<FRSection[]>([]);
@@ -99,9 +99,20 @@ export const StudentManager: React.FC = () => {
   const refreshStudents = async (secs?: FRSection[]) => {
     const sections = secs ?? storedSections;
     const list = await loadUnifiedStudents(sections);
-    setStudents(list);
-    if (list.length > 0 && !violationStudentId) {
-      setViolationStudentId(list[0]!.id);
+
+    // Teacher scope: only students in sections this teacher advises.
+    // Matches Face Registration adviser scope (is_adviser_of_section).
+    let filtered = list;
+    if (isTeacher && user) {
+      const teacherSectionIds = new Set(
+        sections.filter(s => s.teacherId === user.id).map(s => s.id),
+      );
+      filtered = list.filter(s => teacherSectionIds.has(s.section_id));
+    }
+
+    setStudents(filtered);
+    if (filtered.length > 0 && !violationStudentId) {
+      setViolationStudentId(filtered[0]!.id);
     }
   };
 

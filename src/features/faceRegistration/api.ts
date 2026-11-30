@@ -296,6 +296,157 @@ export function saveStoredStudents(students: Student[]): void {
   }
 }
 
+// ── Local-only student isolation (logout/role change safety) ──────────
+
+const KEPT_STUDENTS_KEY_PREFIX = 'srnhs_face_registration_students_v1_kept_';
+
+function keptStudentsKey(userId: string): string {
+  return `${KEPT_STUDENTS_KEY_PREFIX}${userId}`;
+}
+
+/**
+ * Detect students that exist only in localStorage (not in Supabase),
+ * tag them with the owner's user ID, store them separately, and clear
+ * the main student list. Returns the kept students (for logging/notice).
+ * Never deletes local-only data — just moves it to a per-user key so a
+ * different user on the same browser cannot read it.
+ */
+export async function isolateLocalOnlyStudents(userId: string): Promise<Student[]> {
+  const localStudents = getStoredStudents();
+  if (localStudents.length === 0) return [];
+
+  let cloudStudentIds = new Set<string>();
+  if (isSupabaseConfigured && supabase) {
+    try {
+      const { data, error } = await supabase
+        .from('students')
+        .select('id');
+      if (!error && data) {
+        cloudStudentIds = new Set(data.map(r => r.id));
+      }
+    } catch {}
+  }
+
+  const localOnly = localStudents.filter(l => !cloudStudentIds.has(l.id));
+  const syncedIds = localStudents.filter(l => cloudStudentIds.has(l.id)).map(l => l.id);
+
+  if (localOnly.length > 0) {
+    const tagged = localOnly.map(s => ({
+      ...s,
+      __keptBy: userId,
+      __keptAt: new Date().toISOString(),
+    }));
+    try {
+      localStorage.setItem(keptStudentsKey(userId), JSON.stringify(tagged));
+    } catch {}
+
+    // Clear main student list
+    try { localStorage.removeItem(LOCAL_STORAGE_KEY_STUDENTS); } catch {}
+
+    // Clear face_photos for synced students only (keep local-only photos)
+    await clearFacePhotosForStudentIds(syncedIds);
+    return tagged;
+  }
+
+  // No local-only students: clear everything student-related
+  try { localStorage.removeItem(LOCAL_STORAGE_KEY_STUDENTS); } catch {}
+  await clearFacePhotosForStudentIds(localStudents.map(l => l.id));
+  return [];
+}
+
+/**
+ * Clear face_photos IndexedDB entries for the given student IDs.
+ */
+export async function clearFacePhotosForStudentIds(studentIds: string[]): Promise<void> {
+  if (studentIds.length === 0) return;
+  const db = await openFaceDb();
+  if (!db) return;
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const store = tx.objectStore(STORE_NAME);
+  for (const id of studentIds) {
+    try { store.delete(id); } catch {}
+  }
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+/**
+ * Clear the unknown_captures IndexedDB store (used only on non-admin sign-in).
+ */
+export async function clearUnknownCapturesStore(): Promise<void> {
+  const db = await openFaceDb();
+  if (!db) return;
+  if (!db.objectStoreNames.contains('unknown_captures')) return;
+  const tx = db.transaction('unknown_captures', 'readwrite');
+  const store = tx.objectStore('unknown_captures');
+  store.clear();
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+/**
+ * Retry pushing kept local-only students to Supabase on login.
+ * Returns the students that were successfully pushed.
+ */
+export async function retryKeptStudents(userId: string): Promise<Student[]> {
+  const key = keptStudentsKey(userId);
+  const raw = localStorage.getItem(key);
+  if (!raw) return [];
+  let kept: Student[];
+  try { kept = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(kept) || kept.length === 0) return [];
+
+  const successfullyPushed: Student[] = [];
+  for (const student of kept) {
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const nameParts = student.name.trim().split(/\s+/);
+        const firstName = nameParts.slice(0, -1).join(' ') || nameParts[0] || 'Student';
+        const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : '';
+        const gradeLevelNum = student.sectionName === 'Grade 12' ? 12
+          : student.sectionName === 'Grade 11' ? 11
+          : student.sectionName === 'Grade 10' ? 10
+          : 10;
+
+        const photoUrls: string[] = [];
+        if (student.registeredPhotos?.front) photoUrls.push(student.registeredPhotos.front);
+        else if (student.photoUrl) photoUrls.push(student.photoUrl);
+        if (student.registeredPhotos?.left) photoUrls.push(student.registeredPhotos.left);
+        if (student.registeredPhotos?.right) photoUrls.push(student.registeredPhotos.right);
+
+        const { data: inserted, error: insertErr } = await supabase
+          .from('students')
+          .upsert({
+            id: student.id,
+            lrn: student.studentNumber,
+            first_name: firstName,
+            last_name: lastName,
+            gender: 'Not Specified',
+            grade_level: gradeLevelNum,
+            section_id: student.sectionId,
+            parent_consent: true,
+            consent_date: new Date().toISOString().split('T')[0],
+            photo_urls: photoUrls,
+          }, { onConflict: 'id' }).select().single();
+
+        if (!insertErr && inserted) {
+          successfullyPushed.push(student);
+        }
+      } catch {}
+    }
+  }
+
+  if (successfullyPushed.length > 0) {
+    try { localStorage.removeItem(key); } catch {}
+  }
+
+  return successfullyPushed;
+}
+
 // ── Helpers: map between Supabase DB schema and app Student/Section types ────
 
 function dbRowToStudent(row: any, sections: Section[]): Student {

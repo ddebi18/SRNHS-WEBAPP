@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { StaffProfile, UserRole } from '@/types/domain.types';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { logUserAction } from '@/lib/auditLogger';
+import { isolateLocalOnlyStudents, retryKeptStudents, clearUnknownCapturesStore } from '@/features/faceRegistration/api';
 
 export type LoginPortal = 'admin' | 'teacher' | 'guardian';
 
@@ -26,6 +27,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<StaffProfile | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [keptStudentsNotice, setKeptStudentsNotice] = useState<{ count: number; lrns: string[] } | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
 
   // Log authentication outcomes safely (Requirement 5: Never log passwords)
@@ -66,6 +68,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user_id: user.id,
       }).catch(() => {});
     }
+
+    // Isolate local-only students before clearing session data.
+    // Local-only students are kept (tagged with owner userId) so a different
+    // user on the same browser cannot read them. Synced students' data is cleared.
+    const keptStudents = await isolateLocalOnlyStudents(user?.id ?? '');
+    if (keptStudents.length > 0) {
+      setKeptStudentsNotice({
+        count: keptStudents.length,
+        lrns: keptStudents.map(s => s.studentNumber).filter(Boolean),
+      });
+    }
+
+    // Clear unknown_captures IndexedDB store only for non-admin sign-in.
+    if (user?.role !== 'admin') {
+      await clearUnknownCapturesStore();
+    }
+
     if (isSupabaseConfigured && supabase) {
       try {
         await supabase.auth.signOut();
@@ -145,6 +164,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setUser(staffUser);
             setSessionId(session.access_token.slice(-16));
             localStorage.setItem('srnhs-user', JSON.stringify(staffUser));
+            // Retry pushing any locally-kept students for this user back to Supabase.
+            retryKeptStudents(staffUser.id).then(pushed => {
+              if (pushed.length > 0) {
+                console.info(`[Auth] Retried ${pushed.length} kept student(s) for user ${staffUser.id}`);
+              }
+            }).catch(() => {});
           }
         } else {
           // Check if session belongs to a guardian
@@ -169,6 +194,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setUser(guardianUser);
               setSessionId(session.access_token.slice(-16));
               localStorage.setItem('srnhs-user', JSON.stringify(guardianUser));
+              // Retry pushing any locally-kept students for this user back to Supabase.
+              retryKeptStudents(guardianUser.id).then(pushed => {
+                if (pushed.length > 0) {
+                  console.info(`[Auth] Retried ${pushed.length} kept student(s) for user ${guardianUser.id}`);
+                }
+              }).catch(() => {});
             }
           } else {
             await supabase.auth.signOut().catch(() => {});
@@ -345,6 +376,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         logout,
       }}
     >
+      {keptStudentsNotice && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 12,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 9999,
+            background: '#fef3c7',
+            border: '1px solid #d97706',
+            color: '#92400e',
+            padding: '10px 16px',
+            borderRadius: 8,
+            fontSize: 13,
+            fontWeight: 600,
+            boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)',
+          }}
+        >
+          {keptStudentsNotice.count} locally registered student(s) kept private
+          ({keptStudentsNotice.lrns.join(', ')}). They will sync back to the cloud
+          when you log in again.
+        </div>
+      )}
       {children}
     </AuthContext.Provider>
   );
