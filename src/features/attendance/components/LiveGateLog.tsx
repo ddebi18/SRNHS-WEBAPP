@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { RecognitionEvent } from '@/types/domain.types';
 import { Student as FaceRegistrationStudent } from '@/features/faceRegistration/types';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -539,6 +539,8 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
   const [selectedPhotoUrl, setSelectedPhotoUrl] = useState<string | null>(null);
   const [selectedStudentName, setSelectedStudentName] = useState('');
   const [selectedStudentLRN, setSelectedStudentLRN] = useState('');
+  const [unknownCropUrl, setUnknownCropUrl] = useState<string | null>(null);
+  const previousBlobUrlRef = useRef<string | null>(null);
 
   const unknownEvents = events.filter(
     e => e.status === 'unidentified' || e.status === 'ambiguous'
@@ -558,6 +560,33 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
     }
     setDismissedIds(dismissed);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      if (!selectedEvent) {
+        setUnknownCropUrl(null);
+        return;
+      }
+      const entry = unknownFaceCapture.getEntryByEventId(selectedEvent.id);
+      if (!entry) {
+        setUnknownCropUrl(null);
+        return;
+      }
+      const url = await unknownFaceCapture.getCropUrl(entry);
+      if (!cancelled) {
+        // Revoke previous blob URL if we had one.
+        if (previousBlobUrlRef.current) URL.revokeObjectURL(previousBlobUrlRef.current);
+        previousBlobUrlRef.current = url && url.startsWith('blob:') ? url : null;
+        setUnknownCropUrl(url);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (previousBlobUrlRef.current) URL.revokeObjectURL(previousBlobUrlRef.current);
+      previousBlobUrlRef.current = null;
+    };
+  }, [selectedEvent]);
 
   const handleAddToStudent = (evt: RecognitionEvent) => {
     setSelectedEvent(evt);
@@ -645,11 +674,6 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
     const entry = unknownFaceCapture.getEntryByEventId(e.id);
     return !dismissedIds.has(e.id) && entry?.status !== 'dismissed';
   });
-
-  const unknownEntry = selectedEvent
-    ? unknownFaceCapture.getEntryByEventId(selectedEvent.id)
-    : undefined;
-  const unknownCropUrl = unknownEntry ? unknownFaceCapture.getCropUrl(unknownEntry) : null;
 
   if (visibleEvents.length === 0) {
     return (
@@ -739,7 +763,15 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
       {/* Add to existing student modal */}
       <Modal
         isOpen={addToStudentModalOpen}
-        onClose={() => setAddToStudentModalOpen(false)}
+        onClose={() => {
+          setAddToStudentModalOpen(false);
+          setSelectedEvent(null);
+          setUnknownCropUrl(null);
+          if (previousBlobUrlRef.current) {
+            URL.revokeObjectURL(previousBlobUrlRef.current);
+            previousBlobUrlRef.current = null;
+          }
+        }}
         title="Add Face to Existing Student"
         subtitle="Append this unknown face's descriptor to a registered student's biometric record."
         maxWidth="lg"

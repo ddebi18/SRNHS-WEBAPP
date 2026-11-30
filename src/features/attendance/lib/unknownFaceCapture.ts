@@ -385,14 +385,49 @@ export class UnknownFaceCapture {
     return Array.from(this.entries.values()).find(e => e.eventId === eventId);
   }
 
-  /** Best available URL for the entry's crop image. */
-  getCropUrl(entry: UnknownFaceEntry): string | null {
+  /** Signed URL cache keyed by entry id. Revoked when the entry is dismissed/deleted. */
+  private signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+  /** Best available URL for the entry's crop image. Uses a signed URL for Supabase
+   *  storage (private bucket) so teachers can view crops without a public bucket. */
+  async getCropUrl(entry: UnknownFaceEntry): Promise<string | null> {
     if (entry.cropUrl) return entry.cropUrl;
-    if (entry.blob) return URL.createObjectURL(entry.blob);
-    if (entry.source === 'supabase' && entry.cropPath) {
-      return `https://nhbeargdlzcaljndqpzp.supabase.co/storage/v1/object/public/${entry.cropPath}`;
+    if (entry.blob) {
+      const url = URL.createObjectURL(entry.blob);
+      // Blob URLs are short-lived UI references; the caller is responsible for revoking
+      // via URL.revokeObjectURL when done. We cache nothing here.
+      return url;
+    }
+    if (entry.source === 'supabase' && entry.cropPath && supabase && isSupabaseConfigured) {
+      const now = Date.now();
+      const cached = this.signedUrlCache.get(entry.id);
+      if (cached && cached.expiresAt > now) return cached.url;
+      try {
+        const { data, error } = await supabase.storage
+          .from('unidentified-captures')
+          .createSignedUrl(entry.cropPath, 3600);
+        if (error || !data?.signedUrl) {
+          console.warn('[UnknownFace] createSignedUrl failed:', error?.message ?? 'no url');
+          return null;
+        }
+        this.signedUrlCache.set(entry.id, { url: data.signedUrl, expiresAt: now + 3_500_000 });
+        return data.signedUrl;
+      } catch (err) {
+        console.warn('[UnknownFace] createSignedUrl exception:', err);
+        return null;
+      }
     }
     return null;
+  }
+
+  /** Revoke any cached signed URL references for an entry. Call before removing an
+   *  entry from the store to avoid leaking object URLs. */
+  revokeCropUrl(entry: UnknownFaceEntry): void {
+    if (entry.blob) {
+      // Blob URLs created via URL.createObjectURL are not tracked here; callers must
+      // revoke them at the UI layer when the crop image is unmounted.
+    }
+    this.signedUrlCache.delete(entry.id);
   }
 
   /** Dismiss an entry (client-side + persists status change by entry id). */
@@ -400,12 +435,15 @@ export class UnknownFaceCapture {
     const entry = this.entries.get(entryId);
     if (entry) {
       entry.status = 'dismissed';
+      this.signedUrlCache.delete(entryId);
       void updateEntryInIdb(entryId, { status: 'dismissed' });
     }
   }
 
   /** Delete an entry from memory and IndexedDB by entry id. */
   async deleteEntry(entryId: string): Promise<void> {
+    const entry = this.entries.get(entryId);
+    if (entry) this.signedUrlCache.delete(entryId);
     this.entries.delete(entryId);
     void deleteFromIdb(entryId);
   }
