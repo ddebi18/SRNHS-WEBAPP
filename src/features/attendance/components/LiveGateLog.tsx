@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { RecognitionEvent } from '@/types/domain.types';
 import { Student as FaceRegistrationStudent } from '@/features/faceRegistration/types';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -490,7 +490,7 @@ export const LiveGateLog: React.FC = () => {
               <div className="space-y-0.5 leading-relaxed">
                 <span className="font-semibold">RA 10173 Data Privacy Act Compliance:</span>
                 <p className="text-[11px] opacity-90">
-                  Biometric captures of unidentified visitors are stored in an encrypted vault accessible exclusively by authorized administrators. In compliance with school security retention policy, records are automatically purged after 30 days.
+                  Biometric captures of unidentified visitors are stored in an encrypted vault accessible exclusively by authorized administrators. Records are kept until deleted by an administrator.
                 </p>
               </div>
             </div>
@@ -543,9 +543,13 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
   const previousBlobUrlRef = useRef<string | null>(null);
   const [cropUrlByEventId, setCropUrlByEventId] = useState<Record<string, string>>({});
 
-  const unknownEvents = events.filter(
-    e => e.status === 'unidentified' || e.status === 'ambiguous'
-  ).filter(e => !deletedIds.has(e.id));
+  const visibleEvents = useMemo(() => events.filter(e => {
+    if ((e.status !== 'unidentified' && e.status !== 'ambiguous') || deletedIds.has(e.id)) {
+      return false;
+    }
+    const entry = unknownFaceCapture.getEntryByEventId(e.id);
+    return !dismissedIds.has(e.id) && entry?.status !== 'dismissed';
+  }), [events, dismissedIds, deletedIds]);
 
   useEffect(() => {
     setStudents(getStoredStudents());
@@ -691,11 +695,6 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
     }
   };
 
-  const visibleEvents = unknownEvents.filter(e => {
-    const entry = unknownFaceCapture.getEntryByEventId(e.id);
-    return !dismissedIds.has(e.id) && entry?.status !== 'dismissed';
-  });
-
   // Load signed URLs for all visible unknown-face entries so the Gate Log row
   // thumbnails use signed URLs instead of bare public URLs (private bucket).
   useEffect(() => {
@@ -704,17 +703,26 @@ function UnknownFacesList({ events }: UnknownFacesListProps): JSX.Element {
       const nextUrls: Record<string, string> = {};
       for (const evt of visibleEvents) {
         if (cancelled) return;
+        const existingUrl = cropUrlByEventId[evt.id];
+        if (existingUrl) {
+          nextUrls[evt.id] = existingUrl;
+          continue;
+        }
         const entry = unknownFaceCapture.getEntryByEventId(evt.id);
         if (!entry) continue;
         const url = await unknownFaceCapture.getCropUrl(entry);
         if (url && !cancelled) nextUrls[evt.id] = url;
       }
-      if (!cancelled) setCropUrlByEventId(nextUrls);
+      const previousKeys = Object.keys(cropUrlByEventId);
+      const nextKeys = Object.keys(nextUrls);
+      const urlsUnchanged = previousKeys.length === nextKeys.length &&
+        nextKeys.every(key => cropUrlByEventId[key] === nextUrls[key]);
+      if (!cancelled && !urlsUnchanged) setCropUrlByEventId(nextUrls);
     })();
     return () => {
       cancelled = true;
     };
-  }, [visibleEvents]);
+  }, [visibleEvents, cropUrlByEventId]);
 
   if (visibleEvents.length === 0) {
     return (

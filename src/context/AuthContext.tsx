@@ -49,9 +49,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const retryKeptStudentsSafely = async (profile: StaffProfile) => {
+    if (profile.role !== 'admin') return;
+
+    try {
+      const pushed = await retryKeptStudents(profile.id, profile.role);
+      if (pushed.length > 0) {
+        console.info(`[Auth] Retried ${pushed.length} kept student(s) for admin ${profile.id}`);
+      }
+    } catch (error) {
+      console.warn('[Auth] Kept student retry failed; login continues.', error);
+    }
+  };
+
   const clearSession = useCallback(() => {
     setUser(null);
     setSessionId(null);
+    setKeptStudentsNotice(null);
     localStorage.removeItem('srnhs-user');
     localStorage.removeItem('srnhs-session-id');
     localStorage.removeItem('srnhs-last-activity');
@@ -164,12 +178,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setUser(staffUser);
             setSessionId(session.access_token.slice(-16));
             localStorage.setItem('srnhs-user', JSON.stringify(staffUser));
-            // Retry pushing any locally-kept students for this user back to Supabase.
-            retryKeptStudents(staffUser.id).then(pushed => {
-              if (pushed.length > 0) {
-                console.info(`[Auth] Retried ${pushed.length} kept student(s) for user ${staffUser.id}`);
-              }
-            }).catch(() => {});
+            void retryKeptStudentsSafely(staffUser);
           }
         } else {
           // Check if session belongs to a guardian
@@ -194,12 +203,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setUser(guardianUser);
               setSessionId(session.access_token.slice(-16));
               localStorage.setItem('srnhs-user', JSON.stringify(guardianUser));
-              // Retry pushing any locally-kept students for this user back to Supabase.
-              retryKeptStudents(guardianUser.id).then(pushed => {
-                if (pushed.length > 0) {
-                  console.info(`[Auth] Retried ${pushed.length} kept student(s) for user ${guardianUser.id}`);
-                }
-              }).catch(() => {});
             }
           } else {
             await supabase.auth.signOut().catch(() => {});
@@ -337,6 +340,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       const newSessionId = `sess-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+      setKeptStudentsNotice(null);
       setUser(effectiveProfile);
       setSessionId(newSessionId);
       localStorage.setItem('srnhs-user', JSON.stringify(effectiveProfile));
@@ -351,6 +355,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user_id: effectiveProfile.id,
         metadata: { portal },
       }).catch(() => {});
+      void retryKeptStudentsSafely(effectiveProfile);
       setIsLoading(false);
       return { success: true };
     } catch (err) {

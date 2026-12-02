@@ -1,4 +1,5 @@
 import { Student, Section, FaceRegistrationPayload, FaceRegistrationResult } from './types';
+import { UserRole } from '@/types/domain.types';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { FACE_DESCRIPTOR_VERSION } from '@/features/attendance/lib/faceNetMatcher';
 
@@ -121,6 +122,13 @@ const CANDIDATE_STUDENT_KEYS = [
   'srnhs_students_v1',
   'students',
 ];
+
+function clearStoredStudentKeys(): void {
+  for (const key of CANDIDATE_STUDENT_KEYS) {
+    try { localStorage.removeItem(key); } catch {}
+    try { sessionStorage.removeItem(key); } catch {}
+  }
+}
 
 export function getStoredStudents(): Student[] {
   try {
@@ -313,7 +321,10 @@ function keptStudentsKey(userId: string): string {
  */
 export async function isolateLocalOnlyStudents(userId: string): Promise<Student[]> {
   const localStudents = getStoredStudents();
-  if (localStudents.length === 0) return [];
+  if (localStudents.length === 0) {
+    clearStoredStudentKeys();
+    return [];
+  }
 
   let cloudStudentIds = new Set<string>();
   if (isSupabaseConfigured && supabase) {
@@ -340,8 +351,7 @@ export async function isolateLocalOnlyStudents(userId: string): Promise<Student[
       localStorage.setItem(keptStudentsKey(userId), JSON.stringify(tagged));
     } catch {}
 
-    // Clear main student list
-    try { localStorage.removeItem(LOCAL_STORAGE_KEY_STUDENTS); } catch {}
+    clearStoredStudentKeys();
 
     // Clear face_photos for synced students only (keep local-only photos)
     await clearFacePhotosForStudentIds(syncedIds);
@@ -349,7 +359,7 @@ export async function isolateLocalOnlyStudents(userId: string): Promise<Student[
   }
 
   // No local-only students: clear everything student-related
-  try { localStorage.removeItem(LOCAL_STORAGE_KEY_STUDENTS); } catch {}
+  clearStoredStudentKeys();
   await clearFacePhotosForStudentIds(localStudents.map(l => l.id));
   return [];
 }
@@ -392,7 +402,9 @@ export async function clearUnknownCapturesStore(): Promise<void> {
  * Retry pushing kept local-only students to Supabase on login.
  * Returns the students that were successfully pushed.
  */
-export async function retryKeptStudents(userId: string): Promise<Student[]> {
+export async function retryKeptStudents(userId: string, role: UserRole): Promise<Student[]> {
+  if (role !== 'admin' || !isSupabaseConfigured || !supabase) return [];
+
   const key = keptStudentsKey(userId);
   const raw = localStorage.getItem(key);
   if (!raw) return [];
@@ -402,46 +414,54 @@ export async function retryKeptStudents(userId: string): Promise<Student[]> {
 
   const successfullyPushed: Student[] = [];
   for (const student of kept) {
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const nameParts = student.name.trim().split(/\s+/);
-        const firstName = nameParts.slice(0, -1).join(' ') || nameParts[0] || 'Student';
-        const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : '';
-        const gradeLevelNum = student.sectionName === 'Grade 12' ? 12
-          : student.sectionName === 'Grade 11' ? 11
-          : student.sectionName === 'Grade 10' ? 10
-          : 10;
+    try {
+      const nameParts = student.name.trim().split(/\s+/);
+      const firstName = nameParts.slice(0, -1).join(' ') || nameParts[0] || 'Student';
+      const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : '';
+      const gradeLevelNum = student.sectionName === 'Grade 12' ? 12
+        : student.sectionName === 'Grade 11' ? 11
+        : student.sectionName === 'Grade 10' ? 10
+        : 10;
 
-        const photoUrls: string[] = [];
-        if (student.registeredPhotos?.front) photoUrls.push(student.registeredPhotos.front);
-        else if (student.photoUrl) photoUrls.push(student.photoUrl);
-        if (student.registeredPhotos?.left) photoUrls.push(student.registeredPhotos.left);
-        if (student.registeredPhotos?.right) photoUrls.push(student.registeredPhotos.right);
+      const photoUrls: string[] = [];
+      if (student.registeredPhotos?.front) photoUrls.push(student.registeredPhotos.front);
+      else if (student.photoUrl) photoUrls.push(student.photoUrl);
+      if (student.registeredPhotos?.left) photoUrls.push(student.registeredPhotos.left);
+      if (student.registeredPhotos?.right) photoUrls.push(student.registeredPhotos.right);
 
-        const { data: inserted, error: insertErr } = await supabase
-          .from('students')
-          .upsert({
-            id: student.id,
-            lrn: student.studentNumber,
-            first_name: firstName,
-            last_name: lastName,
-            gender: 'Not Specified',
-            grade_level: gradeLevelNum,
-            section_id: student.sectionId,
-            parent_consent: true,
-            consent_date: new Date().toISOString().split('T')[0],
-            photo_urls: photoUrls,
-          }, { onConflict: 'id' }).select().single();
+      const { data: inserted, error: insertErr } = await supabase
+        .from('students')
+        .upsert({
+          id: student.id,
+          lrn: student.studentNumber,
+          first_name: firstName,
+          last_name: lastName,
+          gender: 'Not Specified',
+          grade_level: gradeLevelNum,
+          section_id: student.sectionId,
+          parent_consent: true,
+          consent_date: new Date().toISOString().split('T')[0],
+          photo_urls: photoUrls,
+        }, { onConflict: 'id' }).select().single();
 
-        if (!insertErr && inserted) {
-          successfullyPushed.push(student);
-        }
-      } catch {}
+      if (!insertErr && inserted) {
+        successfullyPushed.push(student);
+      } else {
+        console.warn('[Auth] Kept student sync failed; record retained for retry.', insertErr?.message);
+      }
+    } catch (error) {
+      console.warn('[Auth] Kept student sync failed; record retained for retry.', error);
     }
   }
 
   if (successfullyPushed.length > 0) {
-    try { localStorage.removeItem(key); } catch {}
+    const pushedIds = new Set(successfullyPushed.map(student => student.id));
+    const remaining = kept.filter(student => !pushedIds.has(student.id));
+    if (remaining.length > 0) {
+      localStorage.setItem(key, JSON.stringify(remaining));
+    } else {
+      localStorage.removeItem(key);
+    }
   }
 
   return successfullyPushed;
