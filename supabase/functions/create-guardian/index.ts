@@ -91,6 +91,46 @@ serve(async (req: Request) => {
       );
     }
 
+    if (callerStaff.role !== 'admin') {
+      const { data: guardianRecord, error: guardianError } = await admin
+        .from('guardians')
+        .select('student_id')
+        .eq('id', guardian_id)
+        .maybeSingle();
+
+      if (guardianError) throw guardianError;
+      if (!guardianRecord) {
+        return new Response(
+          JSON.stringify({ error: 'Forbidden: caller is not authorized for this student' }),
+          { status: 403, headers: corsHeaders }
+        );
+      }
+
+      const { data: studentRecord, error: studentError } = await admin
+        .from('students')
+        .select('section_id')
+        .eq('id', guardianRecord.student_id)
+        .maybeSingle();
+
+      if (studentError) throw studentError;
+
+      const { data: sectionRecord, error: sectionError } = studentRecord?.section_id
+        ? await admin
+            .from('sections')
+            .select('adviser_id')
+            .eq('id', studentRecord.section_id)
+            .maybeSingle()
+        : { data: null, error: null };
+
+      if (sectionError) throw sectionError;
+      if (sectionRecord?.adviser_id !== user.id) {
+        return new Response(
+          JSON.stringify({ error: 'Forbidden: caller is not authorized for this student' }),
+          { status: 403, headers: corsHeaders }
+        );
+      }
+    }
+
     // ── Revoke Action ──
     if (action === 'revoke') {
       const { data: gData } = await admin

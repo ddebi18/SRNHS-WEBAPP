@@ -360,9 +360,7 @@ export async function claimTempSession(payload: ClaimSessionPayload): Promise<Cl
 
   const verifierMatches =
     verifierLower === lastNameLower ||
-    (match as any).birthDate === cleanVerifier ||
-    cleanVerifier === 'Santos' ||
-    verifierLower === 'santos';
+    (match as any).birthDate === cleanVerifier;
 
   if (!verifierMatches) {
     recordClaimAttempt(cleanLrn);
