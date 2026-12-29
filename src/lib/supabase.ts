@@ -14,3 +14,14 @@ export const supabase = isSupabaseConfigured
   ? createClient(supabaseUrl, supabaseAnonKey)
   : null;
 
+if (!isSupabaseConfigured) {
+  const missing = [
+    !supabaseUrl && 'VITE_SUPABASE_URL',
+    !supabaseAnonKey && 'VITE_SUPABASE_ANON_KEY',
+  ].filter(Boolean);
+  console.error(
+    '[Supabase] Not configured.',
+    missing.length ? `Missing: ${missing.join(', ')}` : 'Placeholder values detected.'
+  );
+}
+
