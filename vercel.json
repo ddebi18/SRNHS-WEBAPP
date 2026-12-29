@@ -40,9 +40,6 @@
     }
   ],
   "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/index.html"
-    }
+    { "source": "/((?!assets/|models/).*)", "destination": "/index.html" }
   ]
 }
