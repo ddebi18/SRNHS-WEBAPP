@@ -4,16 +4,19 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { fetchGuardianLinkedStudents } from '@/features/students/api';
 import { Student, Guardian, Announcement } from '@/types/domain.types';
 import { LoadingSpinner } from '@/components/ui/StateViews';
+import { NavigationLayout, NavigationLayoutCustomItem } from '@/components/ui/NavigationLayout';
 import {
   Users,
   Calendar,
   GraduationCap,
   Bell,
-  LogOut,
   ChevronRight,
   FileText,
   Download,
-  Shield,
+  Check,
+  Clock,
+  X,
+  DoorOpen,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -118,17 +121,26 @@ export const GuardianPortalPage: React.FC = () => {
         // Gate attendance
         const { data: gateData } = await supabase
           .from('recognition_events')
-          .select('id, event_type, timestamp, source')
+          .select('id, event_type, captured_at, source')
           .eq('student_id', studentId)
-          .order('timestamp', { ascending: false })
+          .order('captured_at', { ascending: false })
           .limit(50);
 
-        if (gateData) setGateEvents(gateData as GateEvent[]);
+        if (gateData) {
+          setGateEvents(
+            gateData.map((g: any) => ({
+              id: g.id,
+              event_type: g.event_type,
+              timestamp: g.captured_at,
+              source: g.source,
+            }))
+          );
+        }
 
         // Classroom attendance
         const { data: classData } = await supabase
           .from('classroom_attendance')
-          .select('id, date, status, remarks, subjects(title, name)')
+          .select('id, date, status, subjects(title, name)')
           .eq('student_id', studentId)
           .order('date', { ascending: false })
           .limit(50);
@@ -139,7 +151,6 @@ export const GuardianPortalPage: React.FC = () => {
               id: r.id,
               date: r.date,
               status: r.status,
-              remarks: r.remarks,
               subject_title: r.subjects?.title || r.subjects?.name || 'Subject',
             }))
           );
@@ -148,7 +159,7 @@ export const GuardianPortalPage: React.FC = () => {
         // Event attendance
         const { data: eventData } = await supabase
           .from('event_attendance')
-          .select('id, checked_in_at, method, school_events(title, event_date, venue)')
+          .select('id, checked_in_at, method, events(title, event_date, venue)')
           .eq('student_id', studentId)
           .order('checked_in_at', { ascending: false })
           .limit(50);
@@ -157,9 +168,9 @@ export const GuardianPortalPage: React.FC = () => {
           setEventRecords(
             eventData.map((e: any) => ({
               id: e.id,
-              event_title: e.school_events?.title || 'School Event',
-              event_date: e.school_events?.event_date || '',
-              venue: e.school_events?.venue,
+              event_title: e.events?.title || 'School Event',
+              event_date: e.events?.event_date || '',
+              venue: e.events?.venue,
               checked_in_at: e.checked_in_at,
               method: e.method,
             }))
@@ -309,22 +320,41 @@ export const GuardianPortalPage: React.FC = () => {
           .order('created_at', { ascending: false });
 
         if (!error && data) {
-          const mapped: Announcement[] = data.map((row: any) => {
-            const recipient = row.announcement_recipients?.find(
-              (r: any) => r.guardian_id === activeGuardian?.id
-            );
-            return {
-              id: row.id,
-              title: row.title,
-              body: row.body,
-              audience_type: row.audience_type,
-              audience_id: row.audience_id,
-              send_sms: row.send_sms,
-              created_at: row.created_at,
-              attachments: row.announcement_attachments || [],
-              is_read: Boolean(recipient?.read_at),
-            };
-          });
+          const mapped: Announcement[] = await Promise.all(
+            data.map(async (row: any) => {
+              const recipient = row.announcement_recipients?.find(
+                (r: any) => r.guardian_id === activeGuardian?.id
+              );
+              const attachments = await Promise.all(
+                (row.announcement_attachments || []).map(async (att: any) => {
+                  let signedPath = att.storage_path;
+                  if (signedPath && typeof signedPath === 'string' && !signedPath.startsWith('mock://') && !signedPath.startsWith('blob:')) {
+                    const marker = '/storage/v1/object/public/announcement-attachments/';
+                    const idx = signedPath.indexOf(marker);
+                    const relPath = idx >= 0 ? signedPath.slice(idx + marker.length) : signedPath;
+                    if (!relPath.startsWith('http') && supabase) {
+                      const { data: signedData } = await supabase.storage
+                        .from('announcement-attachments')
+                        .createSignedUrl(relPath, 3600);
+                      if (signedData?.signedUrl) signedPath = signedData.signedUrl;
+                    }
+                  }
+                  return { ...att, storage_path: signedPath };
+                })
+              );
+              return {
+                id: row.id,
+                title: row.title,
+                body: row.body,
+                audience_type: row.audience_type,
+                audience_id: row.audience_id,
+                send_sms: row.send_sms,
+                created_at: row.created_at,
+                attachments,
+                is_read: Boolean(recipient?.read_at),
+              };
+            })
+          );
           setAnnouncements(mapped);
         }
       } catch (err) {
@@ -394,287 +424,409 @@ export const GuardianPortalPage: React.FC = () => {
 
   const unreadAnnouncementsCount = announcements.filter(a => !a.is_read).length;
 
+  const guardianNavItems: NavigationLayoutCustomItem[] = useMemo(
+    () => [
+      { id: 'attendance', label: 'Attendance History', icon: Calendar },
+      { id: 'grades', label: 'Academic Grades', icon: GraduationCap },
+      {
+        id: 'announcements',
+        label: 'Memos & Announcements',
+        icon: Bell,
+        badge: unreadAnnouncementsCount,
+      },
+    ],
+    [unreadAnnouncementsCount]
+  );
+
+  const tabMeta: Record<ActiveTab, { title: string; description: string }> = {
+    attendance: {
+      title: 'Attendance History',
+      description: 'Review classroom attendance, campus gate scans, and school event participation.',
+    },
+    grades: {
+      title: 'Academic Grades',
+      description: 'Review official DepEd quarterly grades published by faculty.',
+    },
+    announcements: {
+      title: 'Memos & Announcements',
+      description: 'Read official school memos, notices, and attachments for your child.',
+    },
+  };
+
+  const sectionLabel =
+    activeChild?.section_name && activeChild.section_name !== 'Unknown Section'
+      ? activeChild.section_name
+      : '';
+
   if (loading) {
-    return <LoadingSpinner label="Loading your parent portal..." />;
+    return (
+      <NavigationLayout
+        customNavItems={guardianNavItems}
+        activeCustomId={activeTab}
+        onSelectCustom={id => setActiveTab(id as ActiveTab)}
+        pageTitleOverride={tabMeta[activeTab].title}
+        portalSubtitle="Guardian Portal"
+        hideStaffFooterLinks
+      >
+        <LoadingSpinner label="Loading your parent portal..." />
+      </NavigationLayout>
+    );
   }
 
   if (childrenList.length === 0) {
     return (
-      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
-        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center space-y-4">
-          <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto">
-            <Users className="w-8 h-8" />
+      <NavigationLayout
+        customNavItems={guardianNavItems}
+        activeCustomId={activeTab}
+        onSelectCustom={id => setActiveTab(id as ActiveTab)}
+        pageTitleOverride="Guardian Portal"
+        portalSubtitle="Guardian Portal"
+        hideStaffFooterLinks
+      >
+        <div className="max-w-md mx-auto my-8 bg-white dark:bg-[#0A2016] border border-slate-200 dark:border-emerald-800/40 rounded-xl p-8 text-center space-y-4 shadow-sm">
+          <div className="w-14 h-14 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+            <Users className="w-7 h-7" />
           </div>
-          <h2 className="text-lg font-bold text-white">No Linked Students Found</h2>
-          <p className="text-xs text-slate-400">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-emerald-50">No Linked Students Found</h2>
+          <p className="text-xs text-slate-500 dark:text-emerald-300/80">
             Your account is verified, but has not yet been linked to a student record. Please contact your section adviser to complete verification.
           </p>
           <button
             onClick={() => logout()}
-            className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold"
+            className="px-4 py-2 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
           >
             Sign Out
           </button>
         </div>
-      </div>
+      </NavigationLayout>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-4 sm:px-8 py-3.5 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-teal-500 to-emerald-600 flex items-center justify-center shadow-md shadow-teal-900/30">
-            <Shield className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-sm font-black tracking-tight text-white">SRNHS Parent Portal</h1>
-            <p className="text-[10px] text-teal-400 font-medium">Official DepEd Monitoring Service</p>
-          </div>
-        </div>
-
-        {/* Child Selector Dropdown */}
-        <div className="flex items-center gap-3">
-          {childrenList.length > 1 && (
-            <div className="flex items-center gap-1.5 bg-slate-800 border border-slate-700 rounded-xl px-3 py-1.5 text-xs">
-              <span className="text-slate-400 text-[11px]">Child:</span>
-              <select
-                value={selectedChildIndex}
-                onChange={e => setSelectedChildIndex(Number(e.target.value))}
-                className="bg-transparent font-bold text-white focus:outline-none cursor-pointer"
-              >
-                {childrenList.map((c, idx) => (
-                  <option key={c.student.id} value={idx} className="bg-slate-900 text-white">
-                    {c.student.first_name} {c.student.last_name} ({c.student.section_name})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <button
-            id="guardian-logout-btn"
-            onClick={() => logout()}
-            className="p-2 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
-            title="Sign Out"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* Main Container */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 py-6 space-y-6">
-        {/* Child Information Header Card */}
-        {activeChild && (
-          <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-900 to-teal-950 border border-slate-800 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-14 h-14 rounded-2xl bg-teal-500/10 border border-teal-500/20 text-teal-400 flex items-center justify-center font-bold text-lg">
-                {activeChild.first_name[0]}{activeChild.last_name[0]}
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-lg font-black text-white">
-                    {activeChild.first_name} {activeChild.middle_name ? `${activeChild.middle_name[0]}. ` : ''}{activeChild.last_name} {activeChild.suffix || ''}
-                  </h2>
-                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-teal-500/10 text-teal-300 border border-teal-500/30">
-                    Grade {activeChild.grade_level} — {activeChild.section_name || 'Section'}
-                  </span>
-                </div>
-                <div className="text-xs text-slate-400 mt-0.5 flex items-center gap-3 font-mono">
-                  <span>LRN: {activeChild.lrn}</span>
-                  {activeGuardian && (
-                    <span className="text-slate-500">Linked: {activeGuardian.relationship}</span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Quick Stat Pill */}
-            {stats.genAvg !== null && (
-              <div className="bg-slate-800/80 border border-slate-700/80 px-4 py-2.5 rounded-2xl text-center self-start sm:self-auto">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">General Average</span>
-                <span className={cn('text-xl font-black', stats.genAvg >= 75 ? 'text-emerald-400' : 'text-rose-400')}>
-                  {stats.genAvg}%
+    <NavigationLayout
+      customNavItems={guardianNavItems}
+      activeCustomId={activeTab}
+      onSelectCustom={id => setActiveTab(id as ActiveTab)}
+      pageTitleOverride={tabMeta[activeTab].title}
+      portalSubtitle="Guardian Portal"
+      hideStaffFooterLinks
+    >
+      <div className="space-y-5 max-w-7xl mx-auto">
+        {/* Header Card (styled like Classroom Attendance) */}
+        <div className="bg-white dark:bg-[#0A2016] rounded-lg p-4 sm:p-5 border border-slate-200 dark:border-emerald-800/40 shadow-sm">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap mb-1.5">
+                <span className="w-1 h-5 bg-primary rounded-sm" />
+                <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-emerald-300">
+                  Guardian Portal
                 </span>
+                {activeChild && (
+                  <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-primary dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/50">
+                    Grade {activeChild.grade_level}{sectionLabel ? ` — ${sectionLabel}` : ''}
+                  </span>
+                )}
               </div>
-            )}
-          </div>
-        )}
 
-        {/* Navigation Tabs */}
-        <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
-          <button
-            onClick={() => setActiveTab('attendance')}
-            className={cn(
-              'px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer',
-              activeTab === 'attendance'
-                ? 'bg-teal-600 text-white shadow-lg shadow-teal-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            )}
-          >
-            <Calendar className="w-4 h-4" />
-            Attendance History
-          </button>
+              <h2 className="text-xl sm:text-2xl font-semibold text-slate-900 dark:text-emerald-50 leading-tight">
+                {tabMeta[activeTab].title}
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-emerald-300/80 mt-1 max-w-2xl">
+                {tabMeta[activeTab].description}
+              </p>
 
-          <button
-            onClick={() => setActiveTab('grades')}
-            className={cn(
-              'px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer',
-              activeTab === 'grades'
-                ? 'bg-teal-600 text-white shadow-lg shadow-teal-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            )}
-          >
-            <GraduationCap className="w-4 h-4" />
-            Academic Grades
-          </button>
-
-          <button
-            onClick={() => setActiveTab('announcements')}
-            className={cn(
-              'px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 relative cursor-pointer',
-              activeTab === 'announcements'
-                ? 'bg-teal-600 text-white shadow-lg shadow-teal-900/30'
-                : 'text-slate-400 hover:text-white hover:bg-slate-900'
-            )}
-          >
-            <Bell className="w-4 h-4" />
-            Memos &amp; Announcements
-            {unreadAnnouncementsCount > 0 && (
-              <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500 text-slate-950">
-                {unreadAnnouncementsCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* ── TAB 1: ATTENDANCE HISTORY ── */}
-        {activeTab === 'attendance' && (
-          <div className="space-y-6">
-            {/* Summary Metrics */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Classes Present</span>
-                <span className="text-2xl font-black text-emerald-400 mt-1 block">{stats.present}</span>
-              </div>
-              <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Tardiness / Late</span>
-                <span className="text-2xl font-black text-amber-400 mt-1 block">{stats.late}</span>
-              </div>
-              <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Unexcused Absences</span>
-                <span className="text-2xl font-black text-rose-400 mt-1 block">{stats.absent}</span>
-              </div>
-              <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Campus Gate Events</span>
-                <span className="text-2xl font-black text-teal-400 mt-1 block">{stats.gateCount}</span>
-              </div>
-            </div>
-
-            {/* Date Range Filter Bar */}
-            <div className="flex items-center justify-between flex-wrap gap-3">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Classroom Subject Attendance</h3>
-              <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 text-xs">
-                {(['all', 'today', 'week', 'month'] as DateFilter[]).map(df => (
-                  <button
-                    key={df}
-                    onClick={() => setDateFilter(df)}
-                    className={cn(
-                      'px-3 py-1 rounded-lg font-semibold transition-colors capitalize cursor-pointer',
-                      dateFilter === df ? 'bg-teal-600 text-white' : 'text-slate-400 hover:text-white'
-                    )}
-                  >
-                    {df === 'all' ? 'All Time' : df}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Classroom Attendance Records */}
-            <div className="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
-              {filteredClassRecords.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500">
-                  No attendance records logged for the selected timeframe.
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-800/80">
-                  {filteredClassRecords.map(r => (
-                    <div key={r.id} className="p-4 flex items-center justify-between hover:bg-slate-800/40 transition-colors">
-                      <div>
-                        <div className="font-bold text-xs text-white">{r.subject_title}</div>
-                        <div className="text-[11px] text-slate-400 font-mono mt-0.5">{r.date}</div>
-                        {r.remarks && <p className="text-[11px] text-slate-500 mt-0.5">{r.remarks}</p>}
-                      </div>
-                      <div>
-                        <span
-                          className={cn(
-                            'px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider border',
-                            r.status === 'present' && 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
-                            r.status === 'late' && 'bg-amber-500/10 text-amber-400 border-amber-500/30',
-                            r.status === 'absent' && 'bg-rose-500/10 text-rose-400 border-rose-500/30',
-                            r.status === 'excused' && 'bg-blue-500/10 text-blue-400 border-blue-500/30'
-                          )}
-                        >
-                          {r.status}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+              {activeChild && (
+                <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-emerald-200/90">
+                  <span className="font-semibold text-slate-900 dark:text-emerald-50">
+                    {activeChild.first_name} {activeChild.middle_name ? `${activeChild.middle_name[0]}. ` : ''}{activeChild.last_name}{activeChild.suffix ? ` ${activeChild.suffix}` : ''}
+                  </span>
+                  <span className="font-mono text-slate-500 dark:text-emerald-300/80">
+                    LRN: {activeChild.lrn}
+                  </span>
+                  {activeGuardian && (
+                    <span className="text-slate-500 dark:text-emerald-300/80">
+                      Relationship: {activeGuardian.relationship}
+                    </span>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Campus Gate Access Logs */}
-            <div className="space-y-3 pt-4 border-t border-slate-800">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Campus Gate RFID / AI Scanner Logs</h3>
-              <div className="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
-                {gateEvents.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">No gate entry/exit events on record.</div>
-                ) : (
-                  <div className="divide-y divide-slate-800/80">
-                    {gateEvents.map(ge => (
-                      <div key={ge.id} className="p-3.5 flex items-center justify-between text-xs">
-                        <div className="flex items-center gap-3">
-                          <span
-                            className={cn(
-                              'px-2 py-0.5 rounded text-[10px] font-bold uppercase',
-                              ge.event_type === 'entry'
-                                ? 'bg-teal-500/20 text-teal-300'
-                                : 'bg-slate-800 text-slate-400'
-                            )}
-                          >
-                            Gate {ge.event_type}
-                          </span>
-                          <span className="text-slate-300 font-medium">{ge.source || 'Automated Gate'}</span>
-                        </div>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {new Date(ge.timestamp).toLocaleString()}
-                        </span>
-                      </div>
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {childrenList.length > 1 && (
+                <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#06180F] rounded-md border border-slate-200 dark:border-emerald-800/40 px-3 py-2">
+                  <Users className="w-4 h-4 text-primary dark:text-emerald-400 shrink-0" />
+                  <select
+                    value={selectedChildIndex}
+                    onChange={e => setSelectedChildIndex(Number(e.target.value))}
+                    aria-label="Select Child"
+                    className="bg-transparent text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
+                  >
+                    {childrenList.map((c, idx) => (
+                      <option key={c.student.id} value={idx} className="dark:bg-slate-900">
+                        {c.student.first_name} {c.student.last_name}
+                        {c.student.section_name ? ` (${c.student.section_name})` : ''}
+                      </option>
                     ))}
+                  </select>
+                </div>
+              )}
+
+              {stats.genAvg !== null && (
+                <div className="bg-slate-50 dark:bg-[#06180F] border border-slate-200 dark:border-emerald-800/40 px-3.5 py-2 rounded-md text-center">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-emerald-300/80 block">
+                    General Average
+                  </span>
+                  <span className={cn('text-lg font-black', stats.genAvg >= 75 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+                    {stats.genAvg}%
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* ── TAB 1: ATTENDANCE HISTORY ── */}
+        {activeTab === 'attendance' && (
+          <div className="space-y-5">
+            {/* Stat Cards (styled like Classroom Attendance) */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 dark:bg-emerald-800/40 border border-slate-200 dark:border-emerald-800/40 rounded-lg overflow-hidden">
+              {[
+                {
+                  label: 'Classes Present',
+                  count: stats.present,
+                  subtext: 'Recorded subject attendance',
+                  accent: 'emerald',
+                  icon: <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />,
+                },
+                {
+                  label: 'Tardiness / Late',
+                  count: stats.late,
+                  subtext: 'Late class arrivals',
+                  accent: 'amber',
+                  icon: <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400" />,
+                },
+                {
+                  label: 'Unexcused Absences',
+                  count: stats.absent,
+                  subtext: 'Missed class sessions',
+                  accent: 'rose',
+                  icon: <X className="w-4 h-4 text-rose-600 dark:text-rose-400" />,
+                },
+                {
+                  label: 'Campus Gate Events',
+                  count: stats.gateCount,
+                  subtext: 'Gate entry & exit scans',
+                  accent: 'blue',
+                  icon: <DoorOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+                },
+              ].map(s => (
+                <div
+                  key={s.label}
+                  className={cn(
+                    'p-3.5 bg-white dark:bg-[#0A2016] flex items-center justify-between gap-3',
+                    s.accent === 'emerald' && 'border-l-4 border-l-emerald-500',
+                    s.accent === 'amber' && 'border-l-4 border-l-amber-500',
+                    s.accent === 'rose' && 'border-l-4 border-l-rose-500',
+                    s.accent === 'blue' && 'border-l-4 border-l-blue-500'
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-emerald-300/80">
+                      {s.label}
+                    </div>
+                    <div className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-emerald-50 tracking-tight mt-0.5">
+                      {s.count}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-emerald-300/70 mt-1 truncate">
+                      {s.subtext}
+                    </div>
                   </div>
-                )}
+                  <div
+                    className={cn(
+                      'w-8 h-8 rounded-md flex items-center justify-center shrink-0',
+                      s.accent === 'emerald' && 'bg-emerald-50 dark:bg-emerald-950/40',
+                      s.accent === 'amber' && 'bg-amber-50 dark:bg-amber-950/40',
+                      s.accent === 'rose' && 'bg-rose-50 dark:bg-rose-950/40',
+                      s.accent === 'blue' && 'bg-blue-50 dark:bg-blue-950/40'
+                    )}
+                  >
+                    {s.icon}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Classroom Subject Attendance Table Card */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Classroom Subject Attendance
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {filteredClassRecords.length} record{filteredClassRecords.length === 1 ? '' : 's'} shown
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs self-start sm:self-auto">
+                  {(['all', 'today', 'week', 'month'] as DateFilter[]).map(df => (
+                    <button
+                      key={df}
+                      onClick={() => setDateFilter(df)}
+                      className={cn(
+                        'px-3 py-1 rounded-md font-semibold transition-colors capitalize cursor-pointer',
+                        dateFilter === df
+                          ? 'bg-primary text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      )}
+                    >
+                      {df === 'all' ? 'All Time' : df}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left min-w-[540px]">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Subject</th>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Date</th>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Remarks</th>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900">
+                    {filteredClassRecords.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500 text-xs">
+                          No attendance records logged for the selected timeframe.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredClassRecords.map(r => (
+                        <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                          <td className="px-4 py-3 text-xs font-medium text-slate-900 dark:text-slate-100">
+                            {r.subject_title}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono text-slate-500 dark:text-slate-400">
+                            {r.date}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+                            {r.remarks || '—'}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <span
+                              className={cn(
+                                'inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase tracking-wide border',
+                                r.status === 'present' && 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800',
+                                r.status === 'late' && 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
+                                r.status === 'absent' && 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
+                                r.status === 'excused' && 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800'
+                              )}
+                            >
+                              {r.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Campus Gate Logs Table Card */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Campus Gate Scanner Logs
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Recent campus entry and exit timestamps.
+                </p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left min-w-[480px]">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Event</th>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Source</th>
+                      <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 text-right">Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900">
+                    {gateEvents.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500 text-xs">
+                          No gate entry/exit events on record.
+                        </td>
+                      </tr>
+                    ) : (
+                      gateEvents.map(ge => (
+                        <tr key={ge.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                          <td className="px-4 py-3">
+                            <span
+                              className={cn(
+                                'inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase border',
+                                ge.event_type === 'entry'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                              )}
+                            >
+                              Gate {ge.event_type}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300 font-medium">
+                            {ge.source || 'Automated Gate'}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono text-slate-500 dark:text-slate-400 text-right">
+                            {new Date(ge.timestamp).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
 
             {/* School Events Attendance */}
             {eventRecords.length > 0 && (
-              <div className="space-y-3 pt-4 border-t border-slate-800">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">School Event Participation</h3>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900 divide-y divide-slate-800/80 overflow-hidden">
-                  {eventRecords.map(er => (
-                    <div key={er.id} className="p-3.5 flex items-center justify-between text-xs">
-                      <div>
-                        <div className="font-bold text-white">{er.event_title}</div>
-                        <div className="text-[11px] text-slate-400">{er.event_date} {er.venue ? `• ${er.venue}` : ''}</div>
-                      </div>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                        Attended
-                      </span>
-                    </div>
-                  ))}
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    School Event Participation
+                  </h3>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left min-w-[480px]">
+                    <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800">
+                      <tr>
+                        <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Event</th>
+                        <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400">Date &amp; Venue</th>
+                        <th className="px-4 py-3 text-xs font-medium text-slate-500 dark:text-slate-400 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900">
+                      {eventRecords.map(er => (
+                        <tr key={er.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                          <td className="px-4 py-3 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {er.event_title}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+                            {er.event_date}{er.venue ? ` · ${er.venue}` : ''}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <span className="inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800">
+                              Attended
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             )}
@@ -683,80 +835,84 @@ export const GuardianPortalPage: React.FC = () => {
 
         {/* ── TAB 2: ACADEMIC GRADES ── */}
         {activeTab === 'grades' && (
-          <div className="space-y-4">
-            <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-between">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Quarterly Academic Progress</h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Quarterly Academic Progress
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Showing official DepEd grades approved and published by faculty.
                 </p>
               </div>
-              <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-teal-500/10 text-teal-300 border border-teal-500/30">
+              <span className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-primary dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 self-start sm:self-auto">
                 Official DepEd Report Card
               </span>
             </div>
 
             {gradesLoading ? (
-              <LoadingSpinner label="Loading official grades..." />
+              <div className="p-8">
+                <LoadingSpinner label="Loading official grades..." />
+              </div>
             ) : gradesRows.length === 0 ? (
-              <div className="p-12 text-center rounded-3xl bg-slate-900 border border-slate-800 text-slate-500 space-y-2">
-                <GraduationCap className="w-8 h-8 mx-auto text-slate-600" />
-                <p className="text-sm font-semibold text-slate-300">No Published Grades Available</p>
-                <p className="text-xs text-slate-500">
+              <div className="p-12 text-center text-slate-500 dark:text-slate-400 space-y-2">
+                <GraduationCap className="w-8 h-8 mx-auto text-slate-400 dark:text-slate-600" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">No Published Grades Available</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
                   Grades for this school year have not yet been published by faculty members.
                 </p>
               </div>
             ) : (
-              <div className="rounded-2xl border border-slate-800 bg-slate-900 overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-950/60 border-b border-slate-800 text-slate-400 text-[10px] font-bold uppercase">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left min-w-[600px]">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 font-medium">
                     <tr>
-                      <th className="p-3.5">Learning Area / Subject</th>
-                      <th className="p-3.5 text-center">Q1</th>
-                      <th className="p-3.5 text-center">Q2</th>
-                      <th className="p-3.5 text-center">Q3</th>
-                      <th className="p-3.5 text-center">Q4</th>
-                      <th className="p-3.5 text-center">Final</th>
-                      <th className="p-3.5 text-center">Remarks</th>
+                      <th className="px-4 py-3">Learning Area / Subject</th>
+                      <th className="px-4 py-3 text-center">Q1</th>
+                      <th className="px-4 py-3 text-center">Q2</th>
+                      <th className="px-4 py-3 text-center">Q3</th>
+                      <th className="px-4 py-3 text-center">Q4</th>
+                      <th className="px-4 py-3 text-center">Final</th>
+                      <th className="px-4 py-3 text-center">Remarks</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/80">
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900">
                     {gradesRows.map(row => (
-                      <tr key={row.subject_id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="p-3.5">
-                          <span className="font-bold text-white block">{row.subject_title}</span>
+                      <tr key={row.subject_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                        <td className="px-4 py-3">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100 block">{row.subject_title}</span>
                           {row.subject_code && (
-                            <span className="text-[10px] font-mono text-slate-400">{row.subject_code}</span>
+                            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{row.subject_code}</span>
                           )}
                         </td>
-                        <td className="p-3.5 text-center font-mono font-semibold">
+                        <td className="px-4 py-3 text-center font-mono font-semibold text-slate-700 dark:text-slate-200">
                           {row.q1 !== null && row.q1 !== undefined ? row.q1 : '—'}
                         </td>
-                        <td className="p-3.5 text-center font-mono font-semibold">
+                        <td className="px-4 py-3 text-center font-mono font-semibold text-slate-700 dark:text-slate-200">
                           {row.q2 !== null && row.q2 !== undefined ? row.q2 : '—'}
                         </td>
-                        <td className="p-3.5 text-center font-mono font-semibold">
+                        <td className="px-4 py-3 text-center font-mono font-semibold text-slate-700 dark:text-slate-200">
                           {row.q3 !== null && row.q3 !== undefined ? row.q3 : '—'}
                         </td>
-                        <td className="p-3.5 text-center font-mono font-semibold">
+                        <td className="px-4 py-3 text-center font-mono font-semibold text-slate-700 dark:text-slate-200">
                           {row.q4 !== null && row.q4 !== undefined ? row.q4 : '—'}
                         </td>
-                        <td className="p-3.5 text-center font-mono font-bold text-teal-400">
+                        <td className="px-4 py-3 text-center font-mono font-bold text-primary dark:text-emerald-400">
                           {row.final_rating !== null && row.final_rating !== undefined ? row.final_rating : '—'}
                         </td>
-                        <td className="p-3.5 text-center">
+                        <td className="px-4 py-3 text-center">
                           {row.remark === 'Passed' && (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800">
                               Passed
                             </span>
                           )}
                           {row.remark === 'Failed' && (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/30">
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800">
                               Failed
                             </span>
                           )}
                           {row.remark === 'Incomplete' && (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-400">
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                               Pending
                             </span>
                           )}
@@ -772,53 +928,60 @@ export const GuardianPortalPage: React.FC = () => {
 
         {/* ── TAB 3: ANNOUNCEMENTS & MEMOS ── */}
         {activeTab === 'announcements' && (
-          <div className="space-y-4">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              School Memos &amp; Parent Notifications ({announcements.length})
-            </h3>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                School Memos &amp; Parent Notifications ({announcements.length})
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Click any memo to read the full details and view attachments.
+              </p>
+            </div>
 
             {announcements.length === 0 ? (
-              <div className="p-12 text-center rounded-3xl bg-slate-900 border border-slate-800 text-slate-500 space-y-2">
-                <Bell className="w-8 h-8 mx-auto text-slate-600" />
-                <p className="text-sm font-semibold text-slate-300">No Announcements</p>
-                <p className="text-xs text-slate-500">You are all caught up on all official school announcements.</p>
+              <div className="p-12 text-center text-slate-500 dark:text-slate-400 space-y-2">
+                <Bell className="w-8 h-8 mx-auto text-slate-400 dark:text-slate-600" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">No Announcements</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  You are all caught up on all official school announcements.
+                </p>
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="divide-y divide-slate-200 dark:divide-slate-800">
                 {announcements.map(ann => (
                   <div
                     key={ann.id}
                     onClick={() => handleOpenAnnouncement(ann)}
                     className={cn(
-                      'p-5 rounded-2xl border transition-all cursor-pointer',
+                      'p-4 sm:p-5 transition-colors cursor-pointer',
                       ann.is_read
-                        ? 'bg-slate-900 border-slate-800 hover:border-slate-700'
-                        : 'bg-teal-950/30 border-teal-500/40 hover:border-teal-400 shadow-md shadow-teal-950/20'
+                        ? 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                        : 'bg-emerald-50/50 dark:bg-emerald-950/20 border-l-4 border-l-primary hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
                     )}
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h4 className="text-sm font-bold text-white">{ann.title}</h4>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{ann.title}</h4>
                           {!ann.is_read && (
-                            <span className="px-1.5 py-0.2 rounded-full text-[9px] font-black uppercase bg-teal-500 text-slate-950">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-primary text-white">
                               New
                             </span>
                           )}
                         </div>
-                        <p className="text-xs text-slate-300 mt-1.5 line-clamp-2 leading-relaxed">
+                        <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 line-clamp-2 leading-relaxed">
                           {ann.body}
                         </p>
-                        <div className="text-[11px] text-slate-500 mt-2 flex items-center gap-2">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-2 flex items-center gap-3">
                           <span>{new Date(ann.created_at).toLocaleDateString()}</span>
                           {ann.attachments && ann.attachments.length > 0 && (
-                            <span className="text-teal-400 flex items-center gap-1 font-medium">
+                            <span className="text-primary dark:text-emerald-400 flex items-center gap-1 font-medium">
                               <FileText className="w-3 h-3" /> {ann.attachments.length} attachment(s)
                             </span>
                           )}
                         </div>
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-500 shrink-0 mt-1" />
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
                     </div>
                   </div>
                 ))}
@@ -826,45 +989,45 @@ export const GuardianPortalPage: React.FC = () => {
             )}
           </div>
         )}
-      </main>
+      </div>
 
       {/* Announcement Detail Modal */}
       {selectedAnnouncement && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 shadow-2xl">
             <div>
-              <span className="text-[10px] font-bold uppercase tracking-wider text-teal-400 block mb-1">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-primary dark:text-emerald-400 block mb-1">
                 Official School Memo
               </span>
-              <h3 className="text-lg font-black text-white">{selectedAnnouncement.title}</h3>
-              <p className="text-[11px] text-slate-500 font-mono mt-0.5">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">{selectedAnnouncement.title}</h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
                 Posted on {new Date(selectedAnnouncement.created_at).toLocaleString()}
               </p>
             </div>
 
-            <div className="text-xs text-slate-200 leading-relaxed max-h-60 overflow-y-auto whitespace-pre-wrap">
+            <div className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed max-h-60 overflow-y-auto whitespace-pre-wrap">
               {selectedAnnouncement.body}
             </div>
 
             {selectedAnnouncement.attachments && selectedAnnouncement.attachments.length > 0 && (
-              <div className="pt-3 border-t border-slate-800 space-y-2">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
                   Attachments
                 </span>
                 {selectedAnnouncement.attachments.map(att => (
                   <div
                     key={att.id}
-                    className="p-2.5 rounded-xl bg-slate-800/80 border border-slate-700 flex items-center justify-between text-xs"
+                    className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs gap-2"
                   >
                     <div className="flex items-center gap-2 truncate">
-                      <FileText className="w-4 h-4 text-teal-400 shrink-0" />
-                      <span className="truncate text-white font-medium">{att.file_name}</span>
+                      <FileText className="w-4 h-4 text-primary dark:text-emerald-400 shrink-0" />
+                      <span className="truncate text-slate-800 dark:text-slate-100 font-medium">{att.file_name}</span>
                     </div>
                     <a
                       href={att.storage_path}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white font-semibold text-[11px] flex items-center gap-1 transition-colors"
+                      className="px-2.5 py-1 rounded-md bg-primary hover:bg-primary/90 text-white font-semibold text-[11px] flex items-center gap-1 transition-colors shrink-0"
                     >
                       <Download className="w-3 h-3" /> View
                     </a>
@@ -873,10 +1036,10 @@ export const GuardianPortalPage: React.FC = () => {
               </div>
             )}
 
-            <div className="pt-3 border-t border-slate-800 flex justify-end">
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">
               <button
                 onClick={() => setSelectedAnnouncement(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs cursor-pointer transition-colors"
+                className="px-4 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs cursor-pointer transition-colors"
               >
                 Close
               </button>
@@ -884,6 +1047,6 @@ export const GuardianPortalPage: React.FC = () => {
           </div>
         </div>
       )}
-    </div>
+    </NavigationLayout>
   );
 };

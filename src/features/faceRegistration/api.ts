@@ -125,8 +125,8 @@ const CANDIDATE_STUDENT_KEYS = [
 
 function clearStoredStudentKeys(): void {
   for (const key of CANDIDATE_STUDENT_KEYS) {
-    try { localStorage.removeItem(key); } catch {}
-    try { sessionStorage.removeItem(key); } catch {}
+    try { localStorage.removeItem(key); } catch { }
+    try { sessionStorage.removeItem(key); } catch { }
   }
 }
 
@@ -168,14 +168,14 @@ export function getStoredStudents(): Student[] {
             });
 
             if (changed || key !== LOCAL_STORAGE_KEY_STUDENTS) {
-              try { localStorage.setItem(LOCAL_STORAGE_KEY_STUDENTS, JSON.stringify(cleaned)); } catch {}
+              try { localStorage.setItem(LOCAL_STORAGE_KEY_STUDENTS, JSON.stringify(cleaned)); } catch { }
             }
             return cleaned;
           }
         }
       }
     }
-  } catch (e) {}
+  } catch (e) { }
   return [];
 }
 
@@ -335,7 +335,7 @@ export async function isolateLocalOnlyStudents(userId: string): Promise<Student[
       if (!error && data) {
         cloudStudentIds = new Set(data.map(r => r.id));
       }
-    } catch {}
+    } catch { }
   }
 
   const localOnly = localStudents.filter(l => !cloudStudentIds.has(l.id));
@@ -349,7 +349,7 @@ export async function isolateLocalOnlyStudents(userId: string): Promise<Student[
     }));
     try {
       localStorage.setItem(keptStudentsKey(userId), JSON.stringify(tagged));
-    } catch {}
+    } catch { }
 
     clearStoredStudentKeys();
 
@@ -374,7 +374,7 @@ export async function clearFacePhotosForStudentIds(studentIds: string[]): Promis
   const tx = db.transaction(STORE_NAME, 'readwrite');
   const store = tx.objectStore(STORE_NAME);
   for (const id of studentIds) {
-    try { store.delete(id); } catch {}
+    try { store.delete(id); } catch { }
   }
   return new Promise((resolve) => {
     tx.oncomplete = () => resolve();
@@ -420,8 +420,8 @@ export async function retryKeptStudents(userId: string, role: UserRole): Promise
       const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : '';
       const gradeLevelNum = student.sectionName === 'Grade 12' ? 12
         : student.sectionName === 'Grade 11' ? 11
-        : student.sectionName === 'Grade 10' ? 10
-        : 10;
+          : student.sectionName === 'Grade 10' ? 10
+            : 10;
 
       const photoUrls: string[] = [];
       if (student.registeredPhotos?.front) photoUrls.push(student.registeredPhotos.front);
@@ -474,7 +474,7 @@ function dbRowToStudent(row: any, sections: Section[]): Student {
   const firstName = row.first_name || '';
   const lastName = row.last_name || '';
   const fullName = [firstName, lastName].filter(Boolean).join(' ') || 'Unknown Student';
-  
+
   const photos = Array.isArray(row.photo_urls)
     ? row.photo_urls
     : (typeof row.photo_urls === 'string' && row.photo_urls ? [row.photo_urls] : []);
@@ -545,7 +545,7 @@ export async function syncFromSupabase(): Promise<{ students: number; sections: 
 
     const dbSections: Section[] = (sectionRows || []).map(dbRowToSection);
     const sectionMap = new Map<string, Section>();
-    
+
     // Seed with local sections
     localSections.forEach(s => {
       if (isValidUUID(s.id)) sectionMap.set(s.id, s);
@@ -563,7 +563,7 @@ export async function syncFromSupabase(): Promise<{ students: number; sections: 
     const mergedSections = Array.from(sectionMap.values());
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY_SECTIONS, JSON.stringify(mergedSections));
-    } catch {}
+    } catch { }
 
     // Cloud push: if local has sections not in Supabase, push them
     const dbSectionIdSet = new Set(dbSections.map(s => s.id));
@@ -574,8 +574,8 @@ export async function syncFromSupabase(): Promise<{ students: number; sections: 
         name: s.name,
         grade_level: s.gradeLevel === 'Grade 12' ? 12
           : s.gradeLevel === 'Grade 11' ? 11
-          : s.gradeLevel === 'Grade 10' ? 10
-          : 10,
+            : s.gradeLevel === 'Grade 10' ? 10
+              : 10,
         adviser_id: (s.teacherId && isValidUUID(s.teacherId)) ? s.teacherId : null,
       }));
       supabase.from('sections').upsert(pushRows, { onConflict: 'id' }).then(({ error }) => {
@@ -584,11 +584,27 @@ export async function syncFromSupabase(): Promise<{ students: number; sections: 
       });
     }
 
-    // 2. Fetch students from Supabase
-    const { data: studentRows, error: stuErr } = await supabase
-      .from('students')
-      .select(SUPABASE_STUDENT_SELECT_BASE)
-      .order('last_name');
+    // 2. Fetch students from Supabase (use scoped RPC for face descriptors; fall back to base columns)
+    let studentRows: any[] | null = null;
+    let stuErr: { message: string } | null = null;
+
+    if (typeof (supabase as any).rpc === 'function') {
+      const rpcRes = await (supabase as any).rpc('get_face_matching_gallery', { p_section_id: null });
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        studentRows = rpcRes.data;
+      } else {
+        stuErr = rpcRes.error;
+      }
+    }
+
+    if (!studentRows) {
+      const fallbackRes = await supabase
+        .from('students')
+        .select(SUPABASE_STUDENT_SELECT_BASE)
+        .order('last_name');
+      studentRows = fallbackRes.data;
+      stuErr = fallbackRes.error;
+    }
 
     if (stuErr) {
       console.warn('[Supabase] Students fetch note:', stuErr.message);
@@ -601,7 +617,7 @@ export async function syncFromSupabase(): Promise<{ students: number; sections: 
     const mergedStudents = dbStudents;
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY_STUDENTS, JSON.stringify(mergedStudents));
-    } catch {}
+    } catch { }
 
     // Notify all components to re-render with fresh data
     window.dispatchEvent(new Event('storage'));
@@ -635,7 +651,7 @@ export async function deleteStudent(studentId: string): Promise<void> {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).delete(studentId);
     }
-  } catch {}
+  } catch { }
 }
 
 export async function addNewStudent(studentData: {
@@ -702,8 +718,8 @@ export async function addNewStudent(studentData: {
       const lastName = nameParts.length > 1 ? nameParts[nameParts.length - 1] : '';
       const gradeLevelNum = section?.gradeLevel === 'Grade 12' ? 12
         : section?.gradeLevel === 'Grade 11' ? 11
-        : section?.gradeLevel === 'Grade 10' ? 10
-        : 10;
+          : section?.gradeLevel === 'Grade 10' ? 10
+            : 10;
 
       // Ensure section exists in Supabase first to satisfy foreign key
       if (section && isValidUUID(section.id)) {
@@ -806,7 +822,7 @@ export function getStoredSections(): Section[] {
           });
 
         if (changed || cleaned.length !== parsed.length) {
-          try { localStorage.setItem(LOCAL_STORAGE_KEY_SECTIONS, JSON.stringify(cleaned)); } catch {}
+          try { localStorage.setItem(LOCAL_STORAGE_KEY_SECTIONS, JSON.stringify(cleaned)); } catch { }
         }
 
         // If any section IDs were migrated, update student references in localStorage
@@ -832,13 +848,13 @@ export function getStoredSections(): Section[] {
                 localStorage.setItem(LOCAL_STORAGE_KEY_STUDENTS, JSON.stringify(updatedStudents));
               }
             }
-          } catch {}
+          } catch { }
         }
 
         return cleaned;
       }
     }
-  } catch (e) {}
+  } catch (e) { }
 
   return [];
 }
@@ -858,8 +874,8 @@ export function saveStoredSections(sections: Section[]): void {
         name: s.name,
         grade_level: s.gradeLevel === 'Grade 12' ? 12
           : s.gradeLevel === 'Grade 11' ? 11
-          : s.gradeLevel === 'Grade 10' ? 10
-          : 10,
+            : s.gradeLevel === 'Grade 10' ? 10
+              : 10,
         adviser_id: (s.teacherId && isValidUUID(s.teacherId)) ? s.teacherId : null,
       }));
       supabase
@@ -1063,7 +1079,7 @@ export async function submitFaceRegistration(
     };
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY_SECTIONS, JSON.stringify(sections));
-    } catch {}
+    } catch { }
   }
 
   return {

@@ -41,7 +41,7 @@ const guardianFormSchema = z.object({
   phone_number: z
     .string()
     .regex(/^(09|\+639)\d{9}$/, 'Please enter a valid Philippine mobile number (09XXXXXXXXX or +639XXXXXXXXX)'),
-  email: z.string().email('Invalid email address').optional().or(z.literal('')),
+  email: z.string().trim().min(1, 'Guardian email is required').email('Invalid email address'),
   address: z.string().optional(),
 });
 
@@ -878,10 +878,11 @@ export const TempAccessPage: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-medium text-neutral-300 mb-1.5">
-                  Email Address (Optional)
+                  Email Address *
                 </label>
                 <input
                   type="email"
+                  required
                   {...registerGuardian('email')}
                   placeholder="parent@example.com"
                   className="w-full px-4 py-2.5 rounded-lg bg-neutral-800 border border-neutral-700 text-neutral-100 text-sm focus:ring-2 focus:ring-primary focus:outline-none"

@@ -356,7 +356,7 @@ export async function executeBulkImport(
             full_name: item.row.guardian_name,
             relationship: item.row.guardian_relationship,
             mobile_number: normalizePHPhone(item.row.guardian_phone),
-            email: item.row.guardian_email,
+            email: (item.row.guardian_email || '').trim(),
             is_primary: true,
           },
           {
@@ -365,7 +365,7 @@ export async function executeBulkImport(
             mobile_number: item.row.guardian_2_phone
               ? normalizePHPhone(item.row.guardian_2_phone)
               : normalizePHPhone(item.row.guardian_phone),
-            email: item.row.guardian_2_email,
+            email: (item.row.guardian_2_email || item.row.guardian_email || '').trim(),
             is_primary: false,
           },
         ],

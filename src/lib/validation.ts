@@ -158,7 +158,7 @@ export const guardianValidationSchema = z.object({
   mobile_number: z.string().refine(isValidPHPhone, {
     message: 'Mobile number must be a valid PH mobile number (e.g. 09171234567 or +639171234567)',
   }),
-  email: z.string().email('Invalid email address').optional().or(z.literal('')),
+  email: z.string().trim().min(1, 'Guardian email is required').email('Invalid email address'),
   address: z.string().max(255).optional().or(z.literal('')),
   is_primary: z.boolean().default(false),
 });

@@ -146,28 +146,27 @@ export async function validateClassQrToken(token: string): Promise<{
     return { valid: true, session: localSession };
   }
 
-  // 2. Query Supabase
+  // 2. Query Supabase via narrow RPC (does not expose active token rows)
   if (supabase && isSupabaseConfigured) {
     try {
       const { data, error } = await supabase
-        .from('class_qr_sessions')
-        .select('*')
-        .eq('token', token)
-        .maybeSingle();
+        .rpc('validate_class_qr_token', { p_token: token });
 
       if (error || !data) {
         return { valid: false, reason: 'Attendance session not found or invalid token.' };
       }
 
-      if (data.revoked_at) {
-        return { valid: false, reason: 'This QR attendance session has been ended.' };
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row || !row.valid) {
+        return {
+          valid: false,
+          reason: typeof row?.reason === 'string' && row.reason
+            ? row.reason
+            : 'Attendance session not found or invalid token.',
+        };
       }
 
-      if (new Date(data.expires_at) <= now) {
-        return { valid: false, reason: 'This QR code has expired. Please ask the teacher for the latest code.' };
-      }
-
-      return { valid: true, session: data as ClassQrSession };
+      return { valid: true };
     } catch (err) {
       console.warn('[ClassQR API] Token validation error:', err);
     }

@@ -47,12 +47,8 @@ export async function uploadAnnouncementAttachment(
     if (error) {
       console.warn('[Announcements] Storage upload fallback notice:', error.message);
     } else if (data) {
-      const { data: pubData } = supabase.storage
-        .from(ATTACHMENT_BUCKET)
-        .getPublicUrl(data.path);
-
       return {
-        storage_path: pubData?.publicUrl || data.path,
+        storage_path: data.path,
         file_name: file.name,
         mime: file.type,
         size: file.size,
@@ -92,23 +88,42 @@ export async function fetchAnnouncements(): Promise<Announcement[]> {
         .order('created_at', { ascending: false });
 
       if (!error && data) {
-        return data.map((row: any) => {
-          const recs = row.announcement_recipients || [];
-          const readCount = recs.filter((r: any) => r.read_at !== null).length;
-          return {
-            id: row.id,
-            title: row.title,
-            body: row.body,
-            audience_type: row.audience_type,
-            audience_id: row.audience_id,
-            send_sms: row.send_sms,
-            created_by: row.created_by,
-            created_at: row.created_at,
-            attachments: row.announcement_attachments || [],
-            recipients_count: recs.length,
-            read_count: readCount,
-          };
-        });
+        return Promise.all(
+          data.map(async (row: any) => {
+            const recs = row.announcement_recipients || [];
+            const readCount = recs.filter((r: any) => r.read_at !== null).length;
+            const attachments = await Promise.all(
+              (row.announcement_attachments || []).map(async (att: any) => {
+                let signedPath = att.storage_path;
+                if (signedPath && typeof signedPath === 'string' && !signedPath.startsWith('mock://') && !signedPath.startsWith('blob:')) {
+                  const marker = `/storage/v1/object/public/${ATTACHMENT_BUCKET}/`;
+                  const idx = signedPath.indexOf(marker);
+                  const relPath = idx >= 0 ? signedPath.slice(idx + marker.length) : signedPath;
+                  if (!relPath.startsWith('http') && supabase) {
+                    const { data: signedData } = await supabase.storage
+                      .from(ATTACHMENT_BUCKET)
+                      .createSignedUrl(relPath, 3600);
+                    if (signedData?.signedUrl) signedPath = signedData.signedUrl;
+                  }
+                }
+                return { ...att, storage_path: signedPath };
+              })
+            );
+            return {
+              id: row.id,
+              title: row.title,
+              body: row.body,
+              audience_type: row.audience_type,
+              audience_id: row.audience_id,
+              send_sms: row.send_sms,
+              created_by: row.created_by,
+              created_at: row.created_at,
+              attachments,
+              recipients_count: recs.length,
+              read_count: readCount,
+            };
+          })
+        );
       }
       console.warn('[Announcements] Supabase fetch error:', error?.message);
     } catch (e) {

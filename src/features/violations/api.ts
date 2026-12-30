@@ -57,10 +57,7 @@ export async function uploadViolationEvidence(file: File): Promise<string> {
         .upload(path, file, { contentType: file.type, upsert: false });
 
       if (!error && data) {
-        const { data: pubData } = supabase.storage
-          .from(EVIDENCE_BUCKET)
-          .getPublicUrl(data.path);
-        return pubData?.publicUrl || data.path;
+        return data.path;
       }
     } catch (err: any) {
       console.warn('[Violations] Evidence upload error:', err.message);
@@ -110,28 +107,44 @@ export async function fetchViolations(filter: FetchViolationsFilter = {}): Promi
 
       const { data, error } = await query;
       if (!error && data) {
-        return data.map((row: any) => ({
-          id: row.id,
-          student_id: row.student_id,
-          student_name: row.students ? `${row.students.first_name} ${row.students.last_name}` : undefined,
-          student_lrn: row.students?.lrn,
-          section_name: row.students?.section_name,
-          violation_type_id: row.violation_type_id,
-          violation_type_name: row.violation_types?.name,
-          violation_type_code: row.violation_types?.code,
-          section_id: row.section_id,
-          school_year_id: row.school_year_id,
-          occurred_at: row.occurred_at,
-          location: row.location,
-          notes: row.notes,
-          evidence_path: row.evidence_path,
-          status: row.status,
-          source: row.source || 'manual',
-          reported_by: row.reported_by,
-          reporter_name: row.staff_profiles?.full_name,
-          created_at: row.created_at,
-          views_count: row.violation_views ? row.violation_views[0]?.count || 0 : 0,
-        }));
+        return Promise.all(
+          data.map(async (row: any) => {
+            let signedEvidence = row.evidence_path;
+            if (signedEvidence && typeof signedEvidence === 'string' && !signedEvidence.startsWith('mock://') && !signedEvidence.startsWith('blob:')) {
+              const marker = `/storage/v1/object/public/${EVIDENCE_BUCKET}/`;
+              const idx = signedEvidence.indexOf(marker);
+              const relPath = idx >= 0 ? signedEvidence.slice(idx + marker.length) : signedEvidence;
+              if (!relPath.startsWith('http') && supabase) {
+                const { data: signedData } = await supabase.storage
+                  .from(EVIDENCE_BUCKET)
+                  .createSignedUrl(relPath, 3600);
+                if (signedData?.signedUrl) signedEvidence = signedData.signedUrl;
+              }
+            }
+            return {
+              id: row.id,
+              student_id: row.student_id,
+              student_name: row.students ? `${row.students.first_name} ${row.students.last_name}` : undefined,
+              student_lrn: row.students?.lrn,
+              section_name: row.students?.section_name,
+              violation_type_id: row.violation_type_id,
+              violation_type_name: row.violation_types?.name,
+              violation_type_code: row.violation_types?.code,
+              section_id: row.section_id,
+              school_year_id: row.school_year_id,
+              occurred_at: row.occurred_at,
+              location: row.location,
+              notes: row.notes,
+              evidence_path: signedEvidence,
+              status: row.status,
+              source: row.source || 'manual',
+              reported_by: row.reported_by,
+              reporter_name: row.staff_profiles?.full_name,
+              created_at: row.created_at,
+              views_count: row.violation_views ? row.violation_views[0]?.count || 0 : 0,
+            };
+          })
+        );
       }
     } catch (e) {
       console.warn('[Violations] Query error:', e);

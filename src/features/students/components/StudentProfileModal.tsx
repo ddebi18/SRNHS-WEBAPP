@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Modal } from '@/components/ui/Modal';
-import { Section } from '@/types/domain.types';
+import { Section, Student } from '@/types/domain.types';
 import { StudentProfileInput, isValidPHPhone, isValidLRN } from '@/lib/validation';
-import { registerStudentWithProfile } from '../api';
+import { registerStudentWithProfile, updateStudentProfileInfo } from '../api';
 import {
   User,
   MapPin,
@@ -22,6 +22,7 @@ interface StudentProfileModalProps {
   onClose: () => void;
   sections: Section[];
   onSuccess: () => void;
+  initialStudent?: Student | null;
 }
 
 type TabType = 'identity' | 'address' | 'personal' | 'school' | 'guardians' | 'enrollment';
@@ -41,7 +42,9 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
   onClose,
   sections,
   onSuccess,
+  initialStudent = null,
 }) => {
+  const isEditing = Boolean(initialStudent);
   const [activeTab, setActiveTab] = useState<TabType>('identity');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -100,6 +103,96 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
   const [sectionId, setSectionId] = useState<string>(sections[0]?.id || '');
 
   const availableSections = sections.filter(s => s.grade_level === gradeLevel);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setActiveTab('identity');
+    setErrorMsg(null);
+
+    if (initialStudent) {
+      setLrn(initialStudent.lrn || '');
+      setFirstName(initialStudent.first_name || '');
+      setMiddleName(initialStudent.middle_name || '');
+      setLastName(initialStudent.last_name || '');
+      setSuffix(initialStudent.suffix || '');
+      setBirthdate(initialStudent.birthdate || '');
+      const rawSex = initialStudent.sex || initialStudent.gender;
+      setSex(rawSex === 'Female' || rawSex === 'Other' ? rawSex : 'Male');
+
+      setHouseStreet(initialStudent.house_street || '');
+      setBarangay(initialStudent.barangay || 'San Roque');
+      setCityMunicipality(initialStudent.city_municipality || 'Antipolo');
+      setProvince(initialStudent.province || 'Rizal');
+      setZipCode(initialStudent.zip_code || '1870');
+
+      setReligion(initialStudent.religion || '');
+      setMotherTongue(initialStudent.mother_tongue || 'Tagalog');
+      setEthnicGroup(initialStudent.ethnic_group || '');
+      setIsPwd(Boolean(initialStudent.is_pwd));
+      setIs4ps(Boolean(initialStudent.is_4ps));
+
+      setPrevSchoolName(initialStudent.prev_school_name || '');
+      setPrevGradeLevel(initialStudent.prev_grade_level ?? '');
+      setPrevGeneralAverage(initialStudent.prev_general_average ?? '');
+      setSchoolYearAdmitted(initialStudent.school_year_admitted || '2026-2027');
+
+      const mappedGuardians: GuardianRow[] = (initialStudent.guardians || []).map((g: any, idx: number) => ({
+        id: g.id,
+        full_name: g.full_name || g.name || '',
+        relationship: g.relationship || (idx === 0 ? 'Mother' : 'Father'),
+        mobile_number: g.mobile_number || g.phone_number || '',
+        email: g.email || '',
+        address: g.address || '',
+        is_primary: Boolean(g.is_primary),
+      }));
+
+      while (mappedGuardians.length < 2) {
+        mappedGuardians.push({
+          full_name: '',
+          relationship: mappedGuardians.length === 0 ? 'Mother' : 'Father',
+          mobile_number: '',
+          email: '',
+          address: '',
+          is_primary: mappedGuardians.length === 0,
+        });
+      }
+      if (!mappedGuardians.some(g => g.is_primary)) {
+        mappedGuardians[0]!.is_primary = true;
+      }
+      setGuardians(mappedGuardians);
+
+      setGradeLevel(initialStudent.grade_level || sections[0]?.grade_level || 10);
+      setSectionId(initialStudent.section_id || sections[0]?.id || '');
+    } else {
+      setLrn('');
+      setFirstName('');
+      setMiddleName('');
+      setLastName('');
+      setSuffix('');
+      setBirthdate('');
+      setSex('Male');
+      setHouseStreet('');
+      setBarangay('San Roque');
+      setCityMunicipality('Antipolo');
+      setProvince('Rizal');
+      setZipCode('1870');
+      setReligion('');
+      setMotherTongue('Tagalog');
+      setEthnicGroup('');
+      setIsPwd(false);
+      setIs4ps(false);
+      setPrevSchoolName('');
+      setPrevGradeLevel('');
+      setPrevGeneralAverage('');
+      setSchoolYearAdmitted('2026-2027');
+      setGuardians([
+        { full_name: '', relationship: 'Mother', mobile_number: '', email: '', address: '', is_primary: true },
+        { full_name: '', relationship: 'Father', mobile_number: '', email: '', address: '', is_primary: false },
+      ]);
+      setGradeLevel(sections[0]?.grade_level || 10);
+      setSectionId(sections[0]?.id || '');
+    }
+  }, [isOpen, initialStudent, sections]);
 
   const handleAddGuardian = () => {
     setGuardians(prev => [
@@ -169,9 +262,16 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
       return;
     }
 
-    const invalidG = guardians.find(g => !g.full_name.trim() || !g.mobile_number.trim());
+    const invalidG = guardians.find(g => !g.full_name.trim() || !g.mobile_number.trim() || !g.email.trim());
     if (invalidG) {
-      setErrorMsg('All guardians must have a full name, relationship, and mobile number.');
+      setErrorMsg('All guardians must have a full name, relationship, mobile number, and email address.');
+      setActiveTab('guardians');
+      return;
+    }
+
+    const invalidEmail = guardians.find(g => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(g.email.trim()));
+    if (invalidEmail) {
+      setErrorMsg(`Guardian "${invalidEmail.full_name}" has an invalid email address.`);
       setActiveTab('guardians');
       return;
     }
@@ -221,10 +321,11 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
       grade_level: gradeLevel,
       section_id: sectionId,
       guardians: guardians.map(g => ({
+        id: g.id,
         full_name: g.full_name.trim(),
         relationship: g.relationship.trim(),
         mobile_number: g.mobile_number.trim(),
-        email: g.email.trim() || undefined,
+        email: g.email.trim(),
         address: g.address.trim() || undefined,
         is_primary: g.is_primary,
       })),
@@ -232,11 +333,15 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
 
     try {
       setIsSubmitting(true);
-      await registerStudentWithProfile(payload);
+      if (isEditing && initialStudent) {
+        await updateStudentProfileInfo(initialStudent.id, payload, initialStudent);
+      } else {
+        await registerStudentWithProfile(payload);
+      }
       onSuccess();
       onClose();
     } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to register student profile.');
+      setErrorMsg(err.message || (isEditing ? 'Failed to update student profile.' : 'Failed to register student profile.'));
     } finally {
       setIsSubmitting(false);
     }
@@ -255,11 +360,21 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="Complete Student Enrollment & Profile Registration"
-      subtitle="DepEd Basic Education Enrollment Form (BEEF) Data Capture"
+      title={isEditing ? 'Re-Register Student Info (Info-Only)' : 'Complete Student Enrollment & Profile Registration'}
+      subtitle={
+        isEditing
+          ? 'Update student profile & guardian contacts — facial recognition data is preserved'
+          : 'DepEd Basic Education Enrollment Form (BEEF) Data Capture'
+      }
       maxWidth="2xl"
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        {isEditing && (
+          <div className="p-3 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-xs text-teal-800 dark:text-teal-300 flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>Info-only re-registration: existing facial recognition photos and descriptors will be kept untouched.</span>
+          </div>
+        )}
         {errorMsg && (
           <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
@@ -673,26 +788,37 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <input
-                      type="email"
-                      value={g.email}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setGuardians(prev => prev.map((item, i) => (i === idx ? { ...item, email: val } : item)));
-                      }}
-                      placeholder="Optional Email"
-                      className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
-                    <input
-                      type="text"
-                      value={g.address}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setGuardians(prev => prev.map((item, i) => (i === idx ? { ...item, address: val } : item)));
-                      }}
-                      placeholder="Optional Guardian Address"
-                      className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    />
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-0.5">
+                        Guardian Email <span className="text-rose-500">*</span>
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={g.email}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setGuardians(prev => prev.map((item, i) => (i === idx ? { ...item, email: val } : item)));
+                        }}
+                        placeholder="parent@example.com"
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-0.5">
+                        Guardian Address
+                      </label>
+                      <input
+                        type="text"
+                        value={g.address}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setGuardians(prev => prev.map((item, i) => (i === idx ? { ...item, address: val } : item)));
+                        }}
+                        placeholder="Optional Guardian Address"
+                        className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                      />
+                    </div>
                   </div>
                 </div>
               ))}
@@ -798,7 +924,9 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
                 disabled={isSubmitting}
                 className="px-5 py-2 text-xs font-semibold rounded-xl bg-primary text-white hover:bg-primary/90 flex items-center gap-1.5 shadow-sm"
               >
-                {isSubmitting ? 'Registering...' : 'Complete Enrollment'}
+                {isSubmitting
+                  ? (isEditing ? 'Saving...' : 'Registering...')
+                  : (isEditing ? 'Save Updated Info' : 'Complete Enrollment')}
               </button>
             )}
           </div>

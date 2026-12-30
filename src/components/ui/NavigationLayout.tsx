@@ -52,15 +52,41 @@ const PAGE_TITLES: Record<string, string> = {
   '/logs': 'Audit Trail / Logs',
 };
 
-export const NavigationLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+export interface NavigationLayoutCustomItem {
+  id: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  badge?: number;
+}
+
+interface NavigationLayoutProps {
+  children: React.ReactNode;
+  customNavItems?: NavigationLayoutCustomItem[];
+  activeCustomId?: string;
+  onSelectCustom?: (id: string) => void;
+  pageTitleOverride?: string;
+  portalSubtitle?: string;
+  hideStaffFooterLinks?: boolean;
+}
+
+export const NavigationLayout: React.FC<NavigationLayoutProps> = ({
+  children,
+  customNavItems,
+  activeCustomId,
+  onSelectCustom,
+  pageTitleOverride,
+  portalSubtitle,
+  hideStaffFooterLinks,
+}) => {
   const { user, role, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const isAdmin = role === 'admin';
+  const isGuardian = role === 'guardian' || Boolean(hideStaffFooterLinks);
 
-  const currentPageTitle = PAGE_TITLES[location.pathname] || 'Dashboard';
+  const currentPageTitle = pageTitleOverride || PAGE_TITLES[location.pathname] || 'Dashboard';
 
   const allNavItems = [
     { label: 'Overview',               path: '/',                  icon: LayoutDashboard, allowed: ['admin', 'teacher'] },
@@ -95,7 +121,13 @@ export const NavigationLayout: React.FC<{ children: React.ReactNode }> = ({ chil
   const handleLogout = async () => {
     const priorRole = role;
     await logout();
-    navigate(priorRole === 'admin' ? '/admin/login' : '/teacher/login', { replace: true });
+    const target =
+      priorRole === 'admin'
+        ? '/admin/login'
+        : priorRole === 'guardian'
+          ? '/guardian/login'
+          : '/teacher/login';
+    navigate(target, { replace: true });
   };
 
   const SidebarContent = () => (
@@ -114,7 +146,7 @@ export const NavigationLayout: React.FC<{ children: React.ReactNode }> = ({ chil
                 {SITE_CONFIG.schoolAcronym}
               </div>
               <div className="text-[10px] text-white/60 leading-tight mt-0.5">
-                Attendance Portal
+                {portalSubtitle || (isGuardian ? 'Guardian Portal' : 'Attendance Portal')}
               </div>
             </div>
           </div>
@@ -132,35 +164,71 @@ export const NavigationLayout: React.FC<{ children: React.ReactNode }> = ({ chil
         <div className="text-[10px] font-semibold text-white/40 uppercase tracking-widest px-3 mb-3">
           Menu
         </div>
-        {allowedNavItems.map(item => {
-          const Icon = item.icon;
-          return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              onClick={() => setMobileMenuOpen(false)}
-              end={item.path === '/'}
-              className={({ isActive }) =>
-                cn(
-                  'flex items-center gap-3 px-3 py-2.5 rounded-lg text-[13px] font-medium transition-colors relative',
+        {customNavItems ? (
+          customNavItems.map(item => {
+            const Icon = item.icon;
+            const isActive = activeCustomId === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  onSelectCustom?.(item.id);
+                  setMobileMenuOpen(false);
+                }}
+                className={cn(
+                  'w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-[13px] font-medium transition-colors relative cursor-pointer text-left',
                   isActive
                     ? 'bg-white/15 text-white font-semibold shadow-sm'
                     : 'text-white/75 hover:bg-white/8 hover:text-white'
-                )
-              }
-            >
-              {({ isActive }) => (
-                <>
+                )}
+              >
+                <span className="flex items-center gap-3 min-w-0">
                   {isActive && (
                     <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-r-full bg-gold" />
                   )}
                   <Icon className="w-[18px] h-[18px] shrink-0" />
-                  <span>{item.label}</span>
-                </>
-              )}
-            </NavLink>
-          );
-        })}
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {typeof item.badge === 'number' && item.badge > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400 text-slate-950 shrink-0">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })
+        ) : (
+          allowedNavItems.map(item => {
+            const Icon = item.icon;
+            return (
+              <NavLink
+                key={item.path}
+                to={item.path}
+                onClick={() => setMobileMenuOpen(false)}
+                end={item.path === '/'}
+                className={({ isActive }) =>
+                  cn(
+                    'flex items-center gap-3 px-3 py-2.5 rounded-lg text-[13px] font-medium transition-colors relative',
+                    isActive
+                      ? 'bg-white/15 text-white font-semibold shadow-sm'
+                      : 'text-white/75 hover:bg-white/8 hover:text-white'
+                  )
+                }
+              >
+                {({ isActive }) => (
+                  <>
+                    {isActive && (
+                      <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-r-full bg-gold" />
+                    )}
+                    <Icon className="w-[18px] h-[18px] shrink-0" />
+                    <span>{item.label}</span>
+                  </>
+                )}
+              </NavLink>
+            );
+          })
+        )}
       </nav>
 
       {/* ── School Quick Info ───────────────────────── */}
@@ -346,11 +414,26 @@ export const NavigationLayout: React.FC<{ children: React.ReactNode }> = ({ chil
                 <div>
                   <div className="text-[10px] font-semibold text-white/40 uppercase tracking-widest mb-3">Quick Links</div>
                   <div className="space-y-1.5">
-                    {['Dashboard Overview', 'Student Records', 'Faculty Management'].map(link => (
-                      <div key={link} className="text-xs text-white/60 hover:text-white transition-colors cursor-pointer">
-                        {link}
-                      </div>
-                    ))}
+                    {isGuardian && customNavItems ? (
+                      customNavItems.map(item => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onSelectCustom?.(item.id)}
+                          className="block text-xs text-white/60 hover:text-white transition-colors cursor-pointer text-left"
+                        >
+                          {item.label}
+                        </button>
+                      ))
+                    ) : !isGuardian ? (
+                      ['Dashboard Overview', 'Student Records', 'Faculty Management'].map(link => (
+                        <div key={link} className="text-xs text-white/60 hover:text-white transition-colors cursor-pointer">
+                          {link}
+                        </div>
+                      ))
+                    ) : (
+                      <div className="text-xs text-white/60">Guardian Portal</div>
+                    )}
                   </div>
                 </div>
 
@@ -387,27 +470,53 @@ export const NavigationLayout: React.FC<{ children: React.ReactNode }> = ({ chil
 
       {/* Mobile Bottom Navigation Bar */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-2 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] flex items-center justify-around shadow-lg transition-colors">
-        {mobileBottomTabs.map(tab => {
-          const Icon = tab.icon;
-          return (
-            <NavLink
-              key={tab.path}
-              to={tab.path}
-              end={tab.path === '/'}
-              className={({ isActive }) =>
-                cn(
-                  'flex flex-col items-center justify-center min-h-11 py-1 px-2 rounded-lg transition-colors min-w-[56px] touch-manipulation',
+        {customNavItems ? (
+          customNavItems.map(tab => {
+            const Icon = tab.icon;
+            const isActive = activeCustomId === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onSelectCustom?.(tab.id)}
+                className={cn(
+                  'relative flex flex-col items-center justify-center min-h-11 py-1 px-2 rounded-lg transition-colors min-w-[56px] touch-manipulation cursor-pointer',
                   isActive
                     ? 'text-primary dark:text-emerald-400 font-semibold'
                     : 'text-slate-500 dark:text-slate-400 font-normal hover:text-slate-800 dark:hover:text-slate-200'
-                )
-              }
-            >
-              <Icon className="w-4 h-4 mb-0.5" />
-              <span className="text-[11px] tracking-tight">{tab.label}</span>
-            </NavLink>
-          );
-        })}
+                )}
+              >
+                <Icon className="w-4 h-4 mb-0.5" />
+                <span className="text-[11px] tracking-tight truncate max-w-[76px]">{tab.label.split(' ')[0]}</span>
+                {typeof tab.badge === 'number' && tab.badge > 0 && (
+                  <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-500" />
+                )}
+              </button>
+            );
+          })
+        ) : (
+          mobileBottomTabs.map(tab => {
+            const Icon = tab.icon;
+            return (
+              <NavLink
+                key={tab.path}
+                to={tab.path}
+                end={tab.path === '/'}
+                className={({ isActive }) =>
+                  cn(
+                    'flex flex-col items-center justify-center min-h-11 py-1 px-2 rounded-lg transition-colors min-w-[56px] touch-manipulation',
+                    isActive
+                      ? 'text-primary dark:text-emerald-400 font-semibold'
+                      : 'text-slate-500 dark:text-slate-400 font-normal hover:text-slate-800 dark:hover:text-slate-200'
+                  )
+                }
+              >
+                <Icon className="w-4 h-4 mb-0.5" />
+                <span className="text-[11px] tracking-tight">{tab.label}</span>
+              </NavLink>
+            );
+          })
+        )}
 
           {/* More / Menu Tab */}
           <button

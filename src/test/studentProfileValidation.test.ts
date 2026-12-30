@@ -27,12 +27,14 @@ describe('Student Profile Validation & Completeness', () => {
         full_name: 'Maria Dela Cruz',
         relationship: 'Mother',
         mobile_number: '09171234567',
+        email: 'maria.delacruz@example.com',
         is_primary: true,
       },
       {
         full_name: 'Juan Dela Cruz Sr.',
         relationship: 'Father',
         mobile_number: '09181234567',
+        email: 'juan.delacruz@example.com',
         is_primary: false,
       },
     ],
@@ -73,11 +75,12 @@ describe('Student Profile Validation & Completeness', () => {
     expect(missingProvince.success).toBe(false);
   });
 
-  it('validates guardian mobile number format (PH mobile)', () => {
+  it('validates guardian mobile number format (PH mobile) and required email', () => {
     const validGuardian = {
       full_name: 'Maria Dela Cruz',
       relationship: 'Mother',
       mobile_number: '09171234567',
+      email: 'maria@example.com',
       is_primary: true,
     };
     expect(guardianValidationSchema.safeParse(validGuardian).success).toBe(true);
@@ -93,6 +96,12 @@ describe('Student Profile Validation & Completeness', () => {
       mobile_number: '12345',
     };
     expect(guardianValidationSchema.safeParse(invalidNumber).success).toBe(false);
+
+    const missingEmail = {
+      ...validGuardian,
+      email: '',
+    };
+    expect(guardianValidationSchema.safeParse(missingEmail).success).toBe(false);
   });
 
   it('accurately identifies whether a student profile is complete or legacy/incomplete', () => {

@@ -91,21 +91,21 @@ serve(async (req: Request) => {
       );
     }
 
+    const { data: guardianRecord, error: guardianError } = await admin
+      .from('guardians')
+      .select('id, student_id, email, mobile_number, full_name, user_id')
+      .eq('id', guardian_id)
+      .maybeSingle();
+
+    if (guardianError) throw guardianError;
+    if (!guardianRecord) {
+      return new Response(
+        JSON.stringify({ error: 'Guardian record not found' }),
+        { status: 404, headers: corsHeaders }
+      );
+    }
+
     if (callerStaff.role !== 'admin') {
-      const { data: guardianRecord, error: guardianError } = await admin
-        .from('guardians')
-        .select('student_id')
-        .eq('id', guardian_id)
-        .maybeSingle();
-
-      if (guardianError) throw guardianError;
-      if (!guardianRecord) {
-        return new Response(
-          JSON.stringify({ error: 'Forbidden: caller is not authorized for this student' }),
-          { status: 403, headers: corsHeaders }
-        );
-      }
-
       const { data: studentRecord, error: studentError } = await admin
         .from('students')
         .select('section_id')
@@ -133,17 +133,9 @@ serve(async (req: Request) => {
 
     // ── Revoke Action ──
     if (action === 'revoke') {
-      const { data: gData } = await admin
-        .from('guardians')
-        .select('user_id')
-        .eq('id', guardian_id)
-        .single();
+      const linkedUserId = guardianRecord.user_id;
 
-      if (gData?.user_id) {
-        await admin.auth.admin.deleteUser(gData.user_id).catch(() => {});
-      }
-
-      await admin
+      const { error: unlinkError } = await admin
         .from('guardians')
         .update({
           user_id: null,
@@ -153,6 +145,26 @@ serve(async (req: Request) => {
         })
         .eq('id', guardian_id);
 
+      if (unlinkError) throw unlinkError;
+
+      if (linkedUserId) {
+        const [{ data: staffMatch }, { count: remainingGuardianLinks }] = await Promise.all([
+          admin
+            .from('staff_profiles')
+            .select('id')
+            .eq('id', linkedUserId)
+            .maybeSingle(),
+          admin
+            .from('guardians')
+            .select('id', { count: 'exact', head: true })
+            .eq('user_id', linkedUserId),
+        ]);
+
+        if (!staffMatch && (remainingGuardianLinks ?? 0) === 0) {
+          await admin.auth.admin.deleteUser(linkedUserId).catch(() => {});
+        }
+      }
+
       return new Response(
         JSON.stringify({ success: true, message: 'Guardian invitation revoked successfully.' }),
         { status: 200, headers: corsHeaders }
@@ -160,17 +172,84 @@ serve(async (req: Request) => {
     }
 
     // ── Invite / Resend Action ──
-    const targetEmail = (email || '').trim().toLowerCase();
-    const effectiveEmail = targetEmail || `${mobile_number?.replace(/[^0-9]/g, '') || guardian_id}@guardian.srnhs.local`;
-    const guardianName = (full_name || 'Guardian').trim();
+    const requestedEmail = (email || '').trim().toLowerCase();
+    const recordEmail = (guardianRecord.email || '').trim().toLowerCase();
+
+    if (recordEmail && requestedEmail && requestedEmail !== recordEmail) {
+      return new Response(
+        JSON.stringify({ error: 'Email does not match the guardian record on file.' }),
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    const fallbackMobile = (guardianRecord.mobile_number || mobile_number || '').replace(/[^0-9]/g, '');
+    const effectiveEmail = recordEmail || requestedEmail || `${fallbackMobile || guardian_id}@guardian.srnhs.local`;
+    const guardianName = (guardianRecord.full_name || full_name || 'Guardian').trim();
 
     let authUserId: string | null = null;
 
-    // Check if user already exists
-    const { data: existingUser } = await admin.auth.admin.getUserByEmail(effectiveEmail).catch(() => ({ data: null }));
+    // Reject if the email belongs to any staff account
+    const { data: staffByEmail, error: staffEmailErr } = await admin
+      .from('staff_profiles')
+      .select('id')
+      .ilike('email', effectiveEmail)
+      .maybeSingle();
 
-    if (existingUser?.user) {
-      authUserId = existingUser.user.id;
+    if (staffEmailErr) throw staffEmailErr;
+    if (staffByEmail) {
+      return new Response(
+        JSON.stringify({ error: 'This email belongs to a staff account and cannot be linked as a guardian.' }),
+        { status: 409, headers: corsHeaders }
+      );
+    }
+
+    // Check if an auth user already exists for this email (supabase-js v2 has no getUserByEmail)
+    let existingUser: { id: string; email?: string; email_confirmed_at?: string | null } | null = null;
+    for (let page = 1; ; page++) {
+      const { data: pageData, error: listErr } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
+      if (listErr) throw listErr;
+      const users = pageData?.users ?? [];
+      const match = users.find((u) => (u.email || '').trim().toLowerCase() === effectiveEmail);
+      if (match) {
+        existingUser = match;
+        break;
+      }
+      if (users.length < 1000) break;
+    }
+
+    let dispatchMessage = `Invitation successfully dispatched to ${effectiveEmail}.`;
+
+    if (existingUser) {
+      const { data: existingStaff, error: staffCheckErr } = await admin
+        .from('staff_profiles')
+        .select('id')
+        .eq('id', existingUser.id)
+        .maybeSingle();
+
+      if (staffCheckErr) throw staffCheckErr;
+      if (existingStaff) {
+        return new Response(
+          JSON.stringify({ error: 'This email belongs to a staff account and cannot be linked as a guardian.' }),
+          { status: 409, headers: corsHeaders }
+        );
+      }
+
+      if (!existingUser.email_confirmed_at) {
+        // User exists from a prior unconfirmed invite — resend the invite email
+        const { error: resendErr } = await admin.auth.admin.inviteUserByEmail(effectiveEmail, {
+          data: { full_name: guardianName, role: 'guardian' },
+          redirectTo: `${siteUrl.replace(/\/$/, '')}/set-password`,
+        });
+        if (resendErr) {
+          return new Response(
+            JSON.stringify({ error: resendErr.message || 'Failed to resend guardian invitation' }),
+            { status: 400, headers: corsHeaders }
+          );
+        }
+      } else {
+        dispatchMessage = `Linked to existing confirmed account (${effectiveEmail}). They can sign in directly at /guardian/login.`;
+      }
+      authUserId = existingUser.id;
     } else {
       const { data: inviteData, error: inviteErr } = await admin.auth.admin.inviteUserByEmail(effectiveEmail, {
         data: { full_name: guardianName, role: 'guardian' },
@@ -188,7 +267,7 @@ serve(async (req: Request) => {
 
     // Update guardian record with auth user_id and invited_at
     const nowIso = new Date().toISOString();
-    await admin
+    const { error: linkError } = await admin
       .from('guardians')
       .update({
         user_id: authUserId,
@@ -197,12 +276,14 @@ serve(async (req: Request) => {
       })
       .eq('id', guardian_id);
 
+    if (linkError) throw linkError;
+
     return new Response(
       JSON.stringify({
         success: true,
         user_id: authUserId,
         invited_at: nowIso,
-        message: `Invitation successfully dispatched to ${effectiveEmail}.`,
+        message: dispatchMessage,
       }),
       { status: 200, headers: corsHeaders }
     );

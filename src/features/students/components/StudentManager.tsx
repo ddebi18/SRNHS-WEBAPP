@@ -4,12 +4,12 @@ import { Student, StudentViolation, Section as DomainSection } from '@/types/dom
 import { DataTable, Column } from '@/components/ui/DataTable';
 import { Modal } from '@/components/ui/Modal';
 import { ViolationSeverityBadge } from '@/components/ui/StatusBadge';
-import { Users, Plus, ShieldCheck, AlertTriangle, Phone, Images, Eye, CheckCircle2, AlertCircle, Trash2, QrCode, Upload, GraduationCap, MapPin, Heart, Send, RefreshCw } from 'lucide-react';
+import { Users, Plus, ShieldCheck, AlertTriangle, Phone, Images, Eye, CheckCircle2, AlertCircle, Trash2, QrCode, Upload, GraduationCap, MapPin, Heart, Send, RefreshCw, Pencil } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { getStoredStudents, getStoredSections, getPhotosFromDb, deleteStudent, syncFromSupabase } from '@/features/faceRegistration/api';
-import { isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { Section as FRSection } from '@/features/faceRegistration/types';
-import { fetchViolations, createViolation, manageGuardianInvite } from '@/features/students/api';
+import { fetchViolations, createViolation, manageGuardianInvite, fetchStudentProfileById } from '@/features/students/api';
 import { GenerateAccessQrModal } from '@/features/tempAccess/components/GenerateAccessQrModal';
 import { isProfileComplete, hasMinimumGuardians } from '@/lib/validation';
 import { StudentProfileModal } from './StudentProfileModal';
@@ -22,15 +22,47 @@ const INITIAL_VIOLATIONS: StudentViolation[] = [];
 
 async function loadUnifiedStudents(sections: FRSection[]): Promise<Student[]> {
   const rawList = getStoredStudents();
+  const cloudById = new Map<string, any>();
+
+  if (supabase && isSupabaseConfigured) {
+    try {
+      const { data: cloudRows, error } = await supabase
+        .from('students')
+        .select(
+          'id, lrn, first_name, middle_name, last_name, suffix, gender, sex, birthdate, house_street, barangay, city_municipality, province, zip_code, prev_school_name, prev_grade_level, school_year_admitted, grade_level, section_id, parent_consent, consent_date, photo_urls, created_at, guardians(*), student_guardians(*)'
+        );
+      if (!error && Array.isArray(cloudRows)) {
+        for (const row of cloudRows) {
+          cloudById.set(row.id, row);
+        }
+      }
+      // Admin-only sensitive fields via SECURITY DEFINER RPC
+      try {
+        const { data: sensitiveRows, error: sensErr } = await supabase.rpc('get_admin_student_sensitive_fields');
+        if (!sensErr && Array.isArray(sensitiveRows)) {
+          for (const sr of sensitiveRows) {
+            const existing = cloudById.get(sr.id);
+            if (existing) {
+              Object.assign(existing, sr);
+            }
+          }
+        }
+      } catch {}
+    } catch (err) {
+      console.warn('[StudentManager] Cloud hydration skipped:', err);
+    }
+  }
+
   return Promise.all(
     rawList.map(async fs => {
+      const cloud = cloudById.get(fs.id);
       const nameParts = fs.name.split(' ');
-      const first = nameParts.slice(0, -1).join(' ') || nameParts[0] || 'Student';
-      const last = nameParts.length > 1 ? nameParts[nameParts.length - 1]! : '';
-      const sec = sections.find(sc => sc.id === fs.sectionId);
-      const gradeLevel = sec ? parseInt(sec.gradeLevel.replace('Grade ', ''), 10) : 0;
+      const first = cloud?.first_name || nameParts.slice(0, -1).join(' ') || nameParts[0] || 'Student';
+      const last = cloud?.last_name || (nameParts.length > 1 ? nameParts[nameParts.length - 1]! : '');
+      const sec = sections.find(sc => sc.id === (cloud?.section_id || fs.sectionId));
+      const gradeLevel = cloud?.grade_level ?? (sec ? parseInt(sec.gradeLevel.replace('Grade ', ''), 10) : 0);
 
-      // Hydrate high-res photos from IndexedDB
+      // Hydrate high-res photos from IndexedDB / cloud
       const dbPhotos = await getPhotosFromDb(fs.id);
       const photoUrls: string[] = [];
       if (dbPhotos?.front) photoUrls.push(dbPhotos.front);
@@ -41,30 +73,81 @@ async function loadUnifiedStudents(sections: FRSection[]): Promise<Student[]> {
         if (fs.registeredPhotos?.left) photoUrls.push(fs.registeredPhotos.left);
         if (fs.registeredPhotos?.right) photoUrls.push(fs.registeredPhotos.right);
         if (photoUrls.length === 0 && fs.photoUrl) photoUrls.push(fs.photoUrl);
+        if (photoUrls.length === 0 && Array.isArray(cloud?.photo_urls)) {
+          photoUrls.push(...cloud.photo_urls);
+        }
       }
+
+      let localGuardians: any[] = [];
+      try {
+        const rawG = localStorage.getItem(`guardians_${fs.id}`);
+        if (rawG) localGuardians = JSON.parse(rawG);
+      } catch {}
+
+      const cloudGuardians = Array.isArray(cloud?.guardians) && cloud.guardians.length > 0
+        ? cloud.guardians
+        : (Array.isArray(cloud?.student_guardians) && cloud.student_guardians.length > 0
+            ? cloud.student_guardians.map((sg: any) => ({
+                id: sg.id,
+                student_id: sg.student_id,
+                full_name: sg.name,
+                name: sg.name,
+                relationship: sg.relationship,
+                mobile_number: sg.phone_number,
+                phone_number: sg.phone_number,
+                is_primary: sg.is_primary,
+                created_at: sg.created_at,
+              }))
+            : []);
+
+      const guardians = cloudGuardians.length > 0
+        ? cloudGuardians
+        : (localGuardians.length > 0
+            ? localGuardians
+            : (fs.guardianName ? [{
+                id: `g-${fs.id}`,
+                student_id: fs.id,
+                name: fs.guardianName,
+                full_name: fs.guardianName,
+                relationship: 'Guardian',
+                phone_number: fs.guardianPhone || '',
+                mobile_number: fs.guardianPhone || '',
+                is_primary: true,
+                created_at: new Date().toISOString(),
+              }] : []));
 
       return {
         id: fs.id,
-        lrn: fs.studentNumber,
+        lrn: cloud?.lrn || fs.studentNumber,
         first_name: first,
+        middle_name: cloud?.middle_name ?? null,
         last_name: last,
-        gender: 'Not Specified',
+        suffix: cloud?.suffix ?? null,
+        gender: cloud?.sex || cloud?.gender || 'Not Specified',
+        sex: cloud?.sex ?? undefined,
+        birthdate: cloud?.birthdate ?? undefined,
+        religion: cloud?.religion ?? null,
+        mother_tongue: cloud?.mother_tongue ?? null,
+        ethnic_group: cloud?.ethnic_group ?? null,
+        is_pwd: Boolean(cloud?.is_pwd),
+        is_4ps: Boolean(cloud?.is_4ps),
+        house_street: cloud?.house_street ?? null,
+        barangay: cloud?.barangay ?? undefined,
+        city_municipality: cloud?.city_municipality ?? undefined,
+        province: cloud?.province ?? undefined,
+        zip_code: cloud?.zip_code ?? null,
+        prev_school_name: cloud?.prev_school_name ?? null,
+        prev_grade_level: cloud?.prev_grade_level ?? null,
+        prev_general_average: cloud?.prev_general_average ?? null,
+        school_year_admitted: cloud?.school_year_admitted ?? null,
         grade_level: gradeLevel,
-        section_id: fs.sectionId,
+        section_id: cloud?.section_id || fs.sectionId,
         section_name: fs.sectionName || sec?.name || 'Unknown Section',
-        parent_consent: true,
-        consent_date: fs.lastRegisteredAt ? fs.lastRegisteredAt.split('T')[0] : undefined,
+        parent_consent: cloud?.parent_consent ?? true,
+        consent_date: cloud?.consent_date || (fs.lastRegisteredAt ? fs.lastRegisteredAt.split('T')[0] : undefined),
         photo_urls: photoUrls,
-        guardians: fs.guardianName ? [{
-          id: `g-${fs.id}`,
-          student_id: fs.id,
-          name: fs.guardianName,
-          relationship: 'Guardian',
-          phone_number: fs.guardianPhone || '',
-          is_primary: true,
-          created_at: new Date().toISOString(),
-        }] : [],
-        created_at: new Date().toISOString(),
+        guardians,
+        created_at: cloud?.created_at || new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
     })
@@ -84,8 +167,23 @@ export const StudentManager: React.FC = () => {
 
   // Modals
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
   const [levelingModalOpen, setLevelingModalOpen] = useState(false);
+
+  const openInfoReRegistration = async (student: Student) => {
+    const hydrated = await fetchStudentProfileById(student.id);
+    const merged: Student = hydrated
+      ? {
+          ...student,
+          ...hydrated,
+          photo_urls: student.photo_urls?.length ? student.photo_urls : (hydrated.photo_urls || []),
+          guardians: hydrated.guardians?.length ? hydrated.guardians : student.guardians,
+        }
+      : student;
+    setEditingStudent(merged);
+    setNewModalOpen(true);
+  };
 
   // Violation Modal
   const [violationModalOpen, setViolationModalOpen] = useState(false);
@@ -256,6 +354,15 @@ export const StudentManager: React.FC = () => {
           </button>
           {isAdmin && (
             <button
+              onClick={() => openInfoReRegistration(s)}
+              className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/40 transition-colors flex items-center gap-1 cursor-pointer"
+              title="Re-register student info only (preserves face data)"
+            >
+              <Pencil className="w-3 h-3" /> Re-Register Info
+            </button>
+          )}
+          {isAdmin && (
+            <button
               onClick={() => handleDeleteStudent(s.id, `${s.first_name} ${s.last_name}`)}
               className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors"
               title="Delete student record"
@@ -279,6 +386,17 @@ export const StudentManager: React.FC = () => {
 
   return (
     <div className="space-y-8">
+      {/* Notice for existing/legacy students to re-register with guardian email & mobile */}
+      <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex items-start gap-3">
+        <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+        <div className="text-xs text-amber-900 dark:text-amber-200 space-y-1">
+          <p className="font-bold">Notice: Existing Students Must Re-Register Guardian Email &amp; Mobile Number</p>
+          <p className="text-amber-800/90 dark:text-amber-300/90">
+            Guardian email and mobile number are now required for all student registrations. Please ask all existing students whose records are missing a guardian email or complete profile details to re-register so Guardian Portal invitations can be sent.
+          </p>
+        </div>
+      </div>
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -515,10 +633,34 @@ export const StudentManager: React.FC = () => {
               </div>
 
               <div className="space-y-2.5">
+                {selectedStudent.guardians?.some(g => !(g as any).email?.trim()) && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>
+                        This existing student is missing a guardian email address. Re-register their info (face data will be preserved) before sending a portal invite.
+                      </span>
+                    </div>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = selectedStudent;
+                          setSelectedStudent(null);
+                          openInfoReRegistration(target);
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-amber-600 hover:bg-amber-500 text-white shrink-0 cursor-pointer"
+                      >
+                        Re-Register Info
+                      </button>
+                    )}
+                  </div>
+                )}
                 {selectedStudent.guardians?.map(g => {
                   const gStatus = (g as any).activated_at ? 'active' : (g as any).invited_at ? 'invited' : 'not_invited';
                   const isProcessing = inviteProcessingId === g.id;
                   const feedback = guardianInviteMsg?.id === g.id ? guardianInviteMsg : null;
+                  const hasEmail = Boolean((g as any).email && String((g as any).email).trim());
 
                   return (
                     <div key={g.id} className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-2">
@@ -555,7 +697,8 @@ export const StudentManager: React.FC = () => {
 
                           {gStatus === 'not_invited' && (
                             <button
-                              disabled={isProcessing}
+                              disabled={isProcessing || !hasEmail}
+                              title={!hasEmail ? 'Guardian email is required before sending a portal invite' : 'Send portal invitation'}
                               onClick={async () => {
                                 setInviteProcessingId(g.id);
                                 setGuardianInviteMsg(null);
@@ -675,12 +818,23 @@ export const StudentManager: React.FC = () => {
         </Modal>
       )}
 
-      {/* Complete Student Profile Registration Modal */}
+      {/* Complete Student Profile Registration / Info-Only Re-Registration Modal */}
       <StudentProfileModal
         isOpen={newModalOpen}
-        onClose={() => setNewModalOpen(false)}
+        onClose={() => {
+          setNewModalOpen(false);
+          setEditingStudent(null);
+        }}
         sections={domainSections}
-        onSuccess={() => refreshStudents()}
+        initialStudent={editingStudent}
+        onSuccess={async () => {
+          if (isSupabaseConfigured) {
+            try {
+              await syncFromSupabase();
+            } catch {}
+          }
+          refreshStudents();
+        }}
       />
 
       {/* Bulk Upload Modal */}

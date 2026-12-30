@@ -90,7 +90,7 @@ export async function fetchFacultyGradesStatus(
     try {
       const { data, error } = await supabase.rpc('get_faculty_grades_status', {
         p_teacher_id: teacherId,
-        p_school_year_id: schoolYearId || null,
+        p_sy_id: schoolYearId || null,
       });
 
       if (!error && data) {

@@ -377,6 +377,217 @@ export async function registerStudentWithProfile(input: StudentProfileInput): Pr
   return studentRecord;
 }
 
+export async function fetchStudentProfileById(studentId: string): Promise<Partial<Student> | null> {
+  if (!supabase || !isSupabaseConfigured || !isValidUUID(studentId)) return null;
+  try {
+    const { data, error } = await supabase
+      .from('students')
+      .select(
+        'id, lrn, first_name, middle_name, last_name, suffix, gender, sex, birthdate, house_street, barangay, city_municipality, province, zip_code, prev_school_name, prev_grade_level, school_year_admitted, grade_level, section_id, parent_consent, consent_date, photo_urls, created_at'
+      )
+      .eq('id', studentId)
+      .maybeSingle();
+    if (error || !data) return null;
+    try {
+      const { data: sensRows } = await supabase.rpc('get_admin_student_sensitive_fields');
+      if (Array.isArray(sensRows)) {
+        const match = sensRows.find((r: any) => r.id === studentId);
+        if (match) Object.assign(data, match);
+      }
+    } catch {}
+    const guardians = await fetchStudentGuardians(studentId);
+    return {
+      ...(data as any),
+      photo_urls: Array.isArray(data.photo_urls) ? data.photo_urls : [],
+      guardians,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Info-only re-registration for an existing student:
+ * updates profile, address, enrollment, and guardians while preserving
+ * existing facial recognition photos and descriptors untouched.
+ */
+export async function updateStudentProfileInfo(
+  studentId: string,
+  input: StudentProfileInput,
+  existingStudent?: Student | null
+): Promise<Student> {
+  const parsed = studentProfileSchema.parse(input);
+  const storedSections = getStoredSections();
+  const matchedSection = storedSections.find(s => s.id === parsed.section_id);
+  const sectionName = matchedSection?.name || existingStudent?.section_name || 'Unassigned';
+
+  const existingGuardians = existingStudent?.guardians || [];
+  const guardians: Guardian[] = parsed.guardians.map((g, idx) => {
+    const existingId = g.id && isValidUUID(g.id) ? g.id : existingGuardians[idx]?.id;
+    const gId = existingId && isValidUUID(existingId) ? existingId : generateUUID();
+    const normPhone = normalizePHPhone(g.mobile_number);
+    return {
+      id: gId,
+      student_id: studentId,
+      full_name: g.full_name.trim(),
+      name: g.full_name.trim(),
+      relationship: g.relationship.trim(),
+      mobile_number: normPhone,
+      phone_number: normPhone,
+      email: g.email.trim(),
+      address: g.address?.trim() || undefined,
+      is_primary: g.is_primary,
+      user_id: existingGuardians.find(eg => eg.id === gId)?.user_id ?? null,
+      invited_at: existingGuardians.find(eg => eg.id === gId)?.invited_at ?? null,
+      activated_at: existingGuardians.find(eg => eg.id === gId)?.activated_at ?? null,
+      created_at: existingGuardians.find(eg => eg.id === gId)?.created_at || new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+  });
+
+  const primaryG = guardians.find(g => g.is_primary) || guardians[0];
+
+  const updatedRecord: Student = {
+    id: studentId,
+    lrn: parsed.lrn.trim(),
+    first_name: parsed.first_name.trim(),
+    middle_name: parsed.middle_name?.trim() || null,
+    last_name: parsed.last_name.trim(),
+    suffix: parsed.suffix?.trim() || null,
+    gender: parsed.sex,
+    sex: parsed.sex,
+    birthdate: parsed.birthdate,
+    religion: parsed.religion?.trim() || null,
+    mother_tongue: parsed.mother_tongue?.trim() || null,
+    ethnic_group: parsed.ethnic_group?.trim() || null,
+    is_pwd: parsed.is_pwd,
+    is_4ps: parsed.is_4ps,
+    house_street: parsed.house_street?.trim() || null,
+    barangay: parsed.barangay.trim(),
+    city_municipality: parsed.city_municipality.trim(),
+    province: parsed.province.trim(),
+    zip_code: parsed.zip_code?.trim() || null,
+    prev_school_name: parsed.prev_school_name?.trim() || null,
+    prev_grade_level: parsed.prev_grade_level ?? null,
+    prev_general_average: parsed.prev_general_average ?? null,
+    school_year_admitted: parsed.school_year_admitted?.trim() || null,
+    grade_level: parsed.grade_level,
+    section_id: parsed.section_id,
+    section_name: sectionName,
+    parent_consent: existingStudent?.parent_consent ?? true,
+    consent_date: existingStudent?.consent_date || new Date().toISOString().split('T')[0],
+    photo_urls: existingStudent?.photo_urls || [],
+    guardians,
+    created_at: existingStudent?.created_at || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  if (supabase && isSupabaseConfigured && isValidUUID(studentId)) {
+    const { error: stuErr } = await supabase
+      .from('students')
+      .update({
+        lrn: updatedRecord.lrn,
+        first_name: updatedRecord.first_name,
+        middle_name: updatedRecord.middle_name,
+        last_name: updatedRecord.last_name,
+        suffix: updatedRecord.suffix,
+        gender: updatedRecord.gender,
+        sex: updatedRecord.sex,
+        birthdate: updatedRecord.birthdate,
+        religion: updatedRecord.religion,
+        mother_tongue: updatedRecord.mother_tongue,
+        ethnic_group: updatedRecord.ethnic_group,
+        is_pwd: updatedRecord.is_pwd,
+        is_4ps: updatedRecord.is_4ps,
+        house_street: updatedRecord.house_street,
+        barangay: updatedRecord.barangay,
+        city_municipality: updatedRecord.city_municipality,
+        province: updatedRecord.province,
+        zip_code: updatedRecord.zip_code,
+        prev_school_name: updatedRecord.prev_school_name,
+        prev_grade_level: updatedRecord.prev_grade_level,
+        prev_general_average: updatedRecord.prev_general_average,
+        school_year_admitted: updatedRecord.school_year_admitted,
+        grade_level: updatedRecord.grade_level,
+        section_id: updatedRecord.section_id,
+      })
+      .eq('id', studentId);
+
+    if (stuErr) {
+      throw new Error(stuErr.message);
+    }
+
+    const existingIds = new Set(existingGuardians.map(eg => eg.id));
+    for (const g of guardians) {
+      const payload = {
+        student_id: studentId,
+        full_name: g.full_name || g.name,
+        relationship: g.relationship,
+        mobile_number: g.mobile_number || g.phone_number,
+        email: g.email || null,
+        address: g.address || null,
+        is_primary: g.is_primary,
+        updated_at: new Date().toISOString(),
+      };
+
+      if (existingIds.has(g.id)) {
+        const { error: gErr } = await supabase.from('guardians').update(payload).eq('id', g.id);
+        if (gErr) throw new Error(gErr.message);
+      } else {
+        const { error: gErr } = await supabase.from('guardians').insert({ id: g.id, ...payload });
+        if (gErr) throw new Error(gErr.message);
+      }
+    }
+
+    if (primaryG) {
+      try {
+        await supabase
+          .from('student_guardians')
+          .upsert({
+            id: primaryG.id,
+            student_id: studentId,
+            name: primaryG.name,
+            relationship: primaryG.relationship,
+            phone_number: primaryG.phone_number,
+            is_primary: true,
+          });
+      } catch {}
+    }
+  }
+
+  // Update local storage without altering faceRegistrationStatus or face data
+  const stored = getStoredStudents();
+  const nextStored = stored.map(s =>
+    s.id === studentId
+      ? {
+          ...s,
+          name: `${updatedRecord.first_name} ${updatedRecord.last_name}`,
+          studentNumber: updatedRecord.lrn,
+          sectionId: updatedRecord.section_id,
+          sectionName: updatedRecord.section_name,
+          guardianName: primaryG?.name,
+          guardianPhone: primaryG?.phone_number,
+        }
+      : s
+  );
+  saveStoredStudents(nextStored);
+  localStorage.setItem(`guardians_${studentId}`, JSON.stringify(guardians));
+
+  logUserAction({
+    action: 'student.profile_updated',
+    entity_type: 'student',
+    entity_id: studentId,
+    metadata: {
+      lrn: updatedRecord.lrn,
+      grade_level: updatedRecord.grade_level,
+      section_id: updatedRecord.section_id,
+      info_only_reregistration: true,
+    },
+  }).catch(() => {});
+
+  return updatedRecord;
+}
+
 // ── Guardian Management & Invite API ───────────────────────────────────────
 
 export async function manageGuardianInvite(params: {
@@ -478,7 +689,7 @@ export async function fetchGuardianLinkedStudents(): Promise<Array<{ student: St
 
     const { data: guardianRows, error: gErr } = await supabase
       .from('guardians')
-      .select('*, students(*)')
+      .select('*, students(id, lrn, first_name, middle_name, last_name, suffix, birthdate, sex, grade_level, section_id, created_at)')
       .eq('user_id', user.id);
 
     if (gErr || !guardianRows) return [];
