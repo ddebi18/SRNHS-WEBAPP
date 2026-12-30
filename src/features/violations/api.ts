@@ -95,9 +95,8 @@ export async function fetchViolations(filter: FetchViolationsFilter = {}): Promi
           source,
           reported_by,
           created_at,
-          students(first_name, last_name, lrn, section_name),
+          students(first_name, last_name, lrn, sections(name)),
           violation_types(id, name, code),
-          staff_profiles(full_name),
           violation_views(count)
         `)
         .order('occurred_at', { ascending: false });
@@ -107,6 +106,20 @@ export async function fetchViolations(filter: FetchViolationsFilter = {}): Promi
 
       const { data, error } = await query;
       if (!error && data) {
+        const reporterIds = Array.from(
+          new Set(data.map((r: any) => r.reported_by).filter((id: unknown): id is string => typeof id === 'string' && id.length > 0))
+        );
+        const reporterMap = new Map<string, string>();
+        if (reporterIds.length > 0) {
+          const { data: staffRows } = await supabase
+            .from('staff_profiles')
+            .select('id, full_name')
+            .in('id', reporterIds);
+          for (const sr of staffRows || []) {
+            reporterMap.set((sr as any).id, (sr as any).full_name);
+          }
+        }
+
         return Promise.all(
           data.map(async (row: any) => {
             let signedEvidence = row.evidence_path;
@@ -126,7 +139,7 @@ export async function fetchViolations(filter: FetchViolationsFilter = {}): Promi
               student_id: row.student_id,
               student_name: row.students ? `${row.students.first_name} ${row.students.last_name}` : undefined,
               student_lrn: row.students?.lrn,
-              section_name: row.students?.section_name,
+              section_name: row.students?.sections?.name,
               violation_type_id: row.violation_type_id,
               violation_type_name: row.violation_types?.name,
               violation_type_code: row.violation_types?.code,
@@ -139,7 +152,7 @@ export async function fetchViolations(filter: FetchViolationsFilter = {}): Promi
               status: row.status,
               source: row.source || 'manual',
               reported_by: row.reported_by,
-              reporter_name: row.staff_profiles?.full_name,
+              reporter_name: row.reported_by ? reporterMap.get(row.reported_by) : undefined,
               created_at: row.created_at,
               views_count: row.violation_views ? row.violation_views[0]?.count || 0 : 0,
             };
@@ -211,7 +224,7 @@ export async function createViolation(
       const { data } = await supabase.auth.getUser();
       reporterId = data?.user?.id || null;
       reporterName = data?.user?.user_metadata?.full_name || reporterName;
-    } catch {}
+    } catch { }
   }
 
   const types = await fetchViolationTypes();
@@ -248,7 +261,7 @@ export async function createViolation(
           source,
           reported_by,
           created_at,
-          students(first_name, last_name, lrn, section_name),
+          students(first_name, last_name, lrn, sections(name)),
           violation_types(name, code)
         `)
         .single();
@@ -266,7 +279,7 @@ export async function createViolation(
           type: matchedType?.name || input.violation_type_id,
           location: input.location,
         },
-      }).catch(() => {});
+      }).catch(() => { });
 
       const stu = (Array.isArray(data.students) ? data.students[0] : data.students) as any;
       const vtype = (Array.isArray(data.violation_types) ? data.violation_types[0] : data.violation_types) as any;
@@ -276,7 +289,7 @@ export async function createViolation(
         student_id: data.student_id,
         student_name: stu ? `${stu.first_name} ${stu.last_name}` : input.student_name,
         student_lrn: stu?.lrn || input.student_lrn,
-        section_name: stu?.section_name,
+        section_name: stu?.sections?.name,
         violation_type_id: data.violation_type_id,
         violation_type_name: vtype?.name || matchedType?.name,
         violation_type_code: vtype?.code || matchedType?.code,
@@ -334,7 +347,7 @@ export async function createViolation(
       student_id: input.student_id,
       type: matchedType?.name || input.violation_type_id,
     },
-  }).catch(() => {});
+  }).catch(() => { });
 
   return { success: true, data: localObj };
 }
@@ -363,7 +376,7 @@ export async function updateViolationStatus(
           entity_type: 'violation',
           entity_id: violationId,
           metadata: { new_status: newStatus, resolution_notes: resolutionNotes },
-        }).catch(() => {});
+        }).catch(() => { });
         return true;
       }
     } catch (e) {
@@ -390,7 +403,7 @@ export async function updateViolationStatus(
     entity_type: 'violation',
     entity_id: violationId,
     metadata: { new_status: newStatus },
-  }).catch(() => {});
+  }).catch(() => { });
 
   return true;
 }
@@ -416,7 +429,7 @@ export async function recordViolationView(
         { onConflict: 'violation_id,user_id' }
       );
       return;
-    } catch {}
+    } catch { }
   }
 
   // Local fallback
@@ -437,7 +450,7 @@ export async function recordViolationView(
       });
     }
     localStorage.setItem(LS_VIEWS, JSON.stringify(views));
-  } catch {}
+  } catch { }
 }
 
 /**
@@ -454,24 +467,37 @@ export async function fetchViolationViews(violationId: string): Promise<Violatio
           user_id,
           role,
           first_seen_at,
-          last_seen_at,
-          staff_profiles(full_name)
+          last_seen_at
         `)
         .eq('violation_id', violationId)
         .order('last_seen_at', { ascending: false });
 
       if (!error && data) {
+        const viewerIds = Array.from(
+          new Set(data.map((r: any) => r.user_id).filter((id: unknown): id is string => typeof id === 'string' && id.length > 0))
+        );
+        const viewerMap = new Map<string, string>();
+        if (viewerIds.length > 0) {
+          const { data: staffRows } = await supabase
+            .from('staff_profiles')
+            .select('id, full_name')
+            .in('id', viewerIds);
+          for (const sr of staffRows || []) {
+            viewerMap.set((sr as any).id, (sr as any).full_name);
+          }
+        }
+
         return data.map((r: any) => ({
           id: r.id,
           violation_id: r.violation_id,
           user_id: r.user_id,
-          user_name: r.staff_profiles?.full_name || 'Staff Member',
+          user_name: (r.user_id ? viewerMap.get(r.user_id) : undefined) || 'Staff Member',
           role: r.role,
           first_seen_at: r.first_seen_at,
           last_seen_at: r.last_seen_at,
         }));
       }
-    } catch {}
+    } catch { }
   }
 
   const views: ViolationView[] = JSON.parse(localStorage.getItem(LS_VIEWS) || '[]');
@@ -482,7 +508,7 @@ export async function fetchViolationViews(violationId: string): Promise<Violatio
  * Subscribe to realtime newly reported student infractions.
  */
 export function subscribeToViolations(onNewViolation: (violation: Violation) => void): () => void {
-  if (!supabase) return () => {};
+  if (!supabase) return () => { };
 
   const channelId = `violations_live_${Date.now()}`;
   let channel: any = null;
@@ -509,7 +535,7 @@ export function subscribeToViolations(onNewViolation: (violation: Violation) => 
     if (supabase && channel) {
       try {
         supabase.removeChannel(channel);
-      } catch {}
+      } catch { }
     }
   };
 }
