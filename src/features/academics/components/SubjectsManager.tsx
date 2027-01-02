@@ -15,10 +15,11 @@ import {
 } from 'lucide-react';
 import { LordIcon, LORD_ICONS } from '@/components/motion/LordIcon';
 import {
-  getStoredSubjects,
-  saveSubjects,
-  generateUUID,
-} from '../academicsStorage';
+  fetchSubjects,
+  createSubject,
+  updateSubject,
+  deleteSubject,
+} from '../api';
 
 const inputCls =
   'w-full px-3 py-2.5 text-xs md:text-sm rounded-lg border border-slate-200 dark:border-slate-700 ' +
@@ -28,6 +29,9 @@ const inputCls =
 export const SubjectsManager: React.FC = () => {
   const { isAdmin } = useRole();
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Modal states
@@ -41,14 +45,22 @@ export const SubjectsManager: React.FC = () => {
   const [subDesc, setSubDesc] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setSubjects(getStoredSubjects());
-  }, []);
-
-  const persistSubjects = (next: Subject[]) => {
-    setSubjects(next);
-    saveSubjects(next);
+  const loadSubjects = async () => {
+    setLoading(true);
+    setPageError(null);
+    try {
+      const data = await fetchSubjects();
+      setSubjects(data);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to load subjects from database.');
+    } finally {
+      setLoading(false);
+    }
   };
+
+  useEffect(() => {
+    loadSubjects();
+  }, []);
 
   const filteredSubjects = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
@@ -85,7 +97,7 @@ export const SubjectsManager: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = subTitle.trim();
     const code = subCode.trim().toUpperCase();
@@ -106,38 +118,46 @@ export const SubjectsManager: React.FC = () => {
       return;
     }
 
-    if (editingSubject) {
-      const updated = subjects.map(s =>
-        s.id === editingSubject.id
-          ? {
-              ...s,
-              code: code || null,
-              title,
-              name: title,
-              description: subDesc.trim() || undefined,
-            }
-          : s
-      );
-      persistSubjects(updated);
-    } else {
-      const newSub: Subject = {
-        id: generateUUID(),
-        code: code || null,
-        title,
-        name: title,
-        description: subDesc.trim() || undefined,
-        created_at: new Date().toISOString(),
-      };
-      persistSubjects([...subjects, newSub]);
+    setSaving(true);
+    setFormError(null);
+    try {
+      if (editingSubject) {
+        const updated = await updateSubject(editingSubject.id, {
+          code: code || null,
+          title,
+          description: subDesc.trim() || undefined,
+        });
+        setSubjects(prev => prev.map(s => (s.id === editingSubject.id ? updated : s)));
+      } else {
+        const created = await createSubject({
+          code: code || null,
+          title,
+          description: subDesc.trim() || undefined,
+        });
+        setSubjects(prev => [...prev, created]);
+      }
+      setIsModalOpen(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save subject.');
+    } finally {
+      setSaving(false);
     }
-
-    setIsModalOpen(false);
   };
 
-  const confirmDelete = () => {
+  const confirmDelete = async () => {
     if (!deleteTarget) return;
-    persistSubjects(subjects.filter(s => s.id !== deleteTarget.id));
-    setDeleteTarget(null);
+    setSaving(true);
+    setPageError(null);
+    try {
+      await deleteSubject(deleteTarget.id);
+      setSubjects(prev => prev.filter(s => s.id !== deleteTarget.id));
+      setDeleteTarget(null);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to delete subject.');
+      setDeleteTarget(null);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -169,6 +189,14 @@ export const SubjectsManager: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* ── Error Banner ── */}
+      {pageError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+          <span>{pageError}</span>
+          <button onClick={loadSubjects} className="underline font-semibold cursor-pointer">Retry</button>
+        </div>
+      )}
 
       {/* ── 2. Stat Summary Cards ── */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
@@ -349,9 +377,10 @@ export const SubjectsManager: React.FC = () => {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#006937] hover:bg-[#008C4A] text-white shadow-sm transition-colors cursor-pointer"
+              disabled={saving}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#006937] hover:bg-[#008C4A] text-white shadow-sm transition-colors cursor-pointer disabled:opacity-50"
             >
-              {editingSubject ? 'Save Changes' : 'Create Subject'}
+              {saving ? 'Saving...' : editingSubject ? 'Save Changes' : 'Create Subject'}
             </button>
           </div>
         </form>

@@ -36,40 +36,34 @@ export async function fetchGrades(
     return local;
   }
 
-  try {
-    let query = supabase
-      .from('grades')
-      .select('*')
-      .eq('section_id', sectionId)
-      .eq('subject_id', subjectId);
+  let query = supabase
+    .from('grades')
+    .select('*')
+    .eq('section_id', sectionId)
+    .eq('subject_id', subjectId);
 
-    if (schoolYearId && isValidUUID(schoolYearId)) {
-      query = query.eq('school_year_id', schoolYearId);
-    }
-
-    const { data, error } = await query;
-    if (!error && data) {
-      // Merge with local state
-      const cloudGrades: Grade[] = data.map((row: any) => ({
-        id: row.id,
-        student_id: row.student_id,
-        subject_id: row.subject_id,
-        section_id: row.section_id,
-        school_year_id: row.school_year_id,
-        quarter: row.quarter,
-        grade: Number(row.grade),
-        is_published: !!row.is_published,
-        recorded_by: row.recorded_by,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      }));
-      return cloudGrades;
-    }
-  } catch (err) {
-    console.warn('[Grades API] Supabase fetch error, fallback to local:', err);
+  if (schoolYearId && isValidUUID(schoolYearId)) {
+    query = query.eq('school_year_id', schoolYearId);
   }
 
-  return local;
+  const { data, error } = await query;
+  if (error) {
+    throw new Error(`Could not load grades: ${error.message}`);
+  }
+
+  return (data || []).map((row: any) => ({
+    id: row.id,
+    student_id: row.student_id,
+    subject_id: row.subject_id,
+    section_id: row.section_id,
+    school_year_id: row.school_year_id,
+    quarter: row.quarter,
+    grade: Number(row.grade),
+    is_published: !!row.is_published,
+    recorded_by: row.recorded_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }));
 }
 
 export async function saveGrades(
@@ -121,36 +115,32 @@ export async function saveGrades(
 
   saveLocalGrades(updatedLocal);
 
-  // 2. Persist to Supabase if configured
+  // 2. Persist to Supabase if configured (throw on error; never silently fall back)
   if (supabase && isSupabaseConfigured) {
-    try {
-      const recordsToUpsert = gradesPayload
-        .filter(item => isValidUUID(item.student_id) && isValidUUID(item.subject_id) && isValidUUID(item.section_id))
-        .map(item => ({
-          student_id: item.student_id,
-          subject_id: item.subject_id,
-          section_id: item.section_id,
-          school_year_id: (item.school_year_id && isValidUUID(item.school_year_id)) ? item.school_year_id : null,
-          quarter: item.quarter,
-          grade: item.grade,
-          is_published: item.is_published ?? false,
-          recorded_by: (item.recorded_by && isValidUUID(item.recorded_by)) ? item.recorded_by : null,
-          updated_at: new Date().toISOString(),
-        }));
+    const recordsToUpsert = gradesPayload
+      .filter(item => isValidUUID(item.student_id) && isValidUUID(item.subject_id) && isValidUUID(item.section_id))
+      .map(item => ({
+        student_id: item.student_id,
+        subject_id: item.subject_id,
+        section_id: item.section_id,
+        school_year_id: (item.school_year_id && isValidUUID(item.school_year_id)) ? item.school_year_id : null,
+        quarter: item.quarter,
+        grade: item.grade,
+        is_published: item.is_published ?? false,
+        recorded_by: (item.recorded_by && isValidUUID(item.recorded_by)) ? item.recorded_by : null,
+        updated_at: new Date().toISOString(),
+      }));
 
-      if (recordsToUpsert.length > 0) {
-        const { error } = await supabase
-          .from('grades')
-          .upsert(recordsToUpsert, {
-            onConflict: 'student_id,subject_id,school_year_id,quarter',
-          });
+    if (recordsToUpsert.length > 0) {
+      const { error } = await supabase
+        .from('grades')
+        .upsert(recordsToUpsert, {
+          onConflict: 'student_id,subject_id,school_year_id,quarter',
+        });
 
-        if (error) {
-          console.warn('[Grades API] Supabase upsert error:', error.message);
-        }
+      if (error) {
+        throw new Error(`Could not save grades: ${error.message}`);
       }
-    } catch (err) {
-      console.warn('[Grades API] Exception upserting grades:', err);
     }
   }
 }
@@ -159,11 +149,17 @@ export async function setQuarterPublicationStatus(
   sectionId: string,
   subjectId: string,
   quarter: 1 | 2 | 3 | 4,
-  isPublished: boolean
+  isPublished: boolean,
+  schoolYearId?: string | null
 ): Promise<void> {
   const local = getLocalGrades();
   const updated = local.map(g => {
-    if (g.section_id === sectionId && g.subject_id === subjectId && g.quarter === quarter) {
+    if (
+      g.section_id === sectionId &&
+      g.subject_id === subjectId &&
+      g.quarter === quarter &&
+      (!schoolYearId || g.school_year_id === schoolYearId)
+    ) {
       return { ...g, is_published: isPublished, updated_at: new Date().toISOString() };
     }
     return g;
@@ -171,17 +167,46 @@ export async function setQuarterPublicationStatus(
   saveLocalGrades(updated);
 
   if (supabase && isSupabaseConfigured && isValidUUID(sectionId) && isValidUUID(subjectId)) {
-    try {
-      await supabase
-        .from('grades')
-        .update({ is_published: isPublished, updated_at: new Date().toISOString() })
-        .eq('section_id', sectionId)
-        .eq('subject_id', subjectId)
-        .eq('quarter', quarter);
-    } catch (err) {
-      console.warn('[Grades API] Publication status update error:', err);
+    let query = supabase
+      .from('grades')
+      .update({ is_published: isPublished, updated_at: new Date().toISOString() })
+      .eq('section_id', sectionId)
+      .eq('subject_id', subjectId)
+      .eq('quarter', quarter);
+
+    if (schoolYearId && isValidUUID(schoolYearId)) {
+      query = query.eq('school_year_id', schoolYearId);
+    }
+
+    const { error } = await query;
+    if (error) {
+      throw new Error(`Could not update grade publication status: ${error.message}`);
     }
   }
+}
+
+async function fetchSectionStudentsForGrades(sectionId: string): Promise<Array<{ id: string; name: string; lrn: string }>> {
+  if (supabase && isSupabaseConfigured && isValidUUID(sectionId)) {
+    const { data, error } = await supabase.rpc('get_assigned_class_roster', {
+      p_section_id: sectionId,
+    });
+    if (error) {
+      throw new Error(`Could not load section roster: ${error.message}`);
+    }
+    return ((data as any[]) || []).map(r => ({
+      id: r.id,
+      name: `${r.first_name || ''} ${r.last_name || ''}`.trim() || 'Student',
+      lrn: r.lrn || '—',
+    }));
+  }
+
+  return getStoredStudents()
+    .filter((s: any) => s.sectionId === sectionId || s.section_id === sectionId)
+    .map((s: any) => ({
+      id: s.id,
+      name: s.name || `${s.first_name || ''} ${s.last_name || ''}`.trim() || 'Student',
+      lrn: s.studentNumber || s.lrn || '—',
+    }));
 }
 
 export async function fetchHydratedQuarterGrades(
@@ -189,12 +214,12 @@ export async function fetchHydratedQuarterGrades(
   subjectId: string,
   schoolYearId?: string
 ): Promise<StudentQuarterGrades[]> {
-  const students = getStoredStudents().filter(
-    (s: any) => s.sectionId === sectionId || s.section_id === sectionId
-  );
-  const grades = await fetchGrades(sectionId, subjectId, schoolYearId);
+  const [students, grades] = await Promise.all([
+    fetchSectionStudentsForGrades(sectionId),
+    fetchGrades(sectionId, subjectId, schoolYearId),
+  ]);
 
-  return students.map((s: any) => {
+  return students.map(s => {
     const studentGrades = grades.filter(g => g.student_id === s.id);
     const q1Obj = studentGrades.find(g => g.quarter === 1);
     const q2Obj = studentGrades.find(g => g.quarter === 2);
@@ -212,8 +237,8 @@ export async function fetchHydratedQuarterGrades(
 
     return {
       student_id: s.id,
-      student_name: s.name || `${s.first_name || ''} ${s.last_name || ''}`.trim() || 'Student',
-      lrn: s.studentNumber || s.lrn || '—',
+      student_name: s.name,
+      lrn: s.lrn,
       q1,
       q2,
       q3,
@@ -236,14 +261,39 @@ export async function fetchGeneralAverages(
   subject_ratings: { subject_id: string; final_rating: number | null }[];
   is_complete: boolean;
 }[]> {
-  const students = getStoredStudents().filter(
-    (s: any) => s.sectionId === sectionId || s.section_id === sectionId
-  );
-  const allGrades = getLocalGrades().filter(
-    g => g.section_id === sectionId && (!schoolYearId || g.school_year_id === schoolYearId)
-  );
+  const students = await fetchSectionStudentsForGrades(sectionId);
+  let allGrades: Grade[] = [];
 
-  return students.map((s: any) => {
+  if (supabase && isSupabaseConfigured && isValidUUID(sectionId)) {
+    let query = supabase
+      .from('grades')
+      .select('*')
+      .eq('section_id', sectionId);
+    if (schoolYearId && isValidUUID(schoolYearId)) {
+      query = query.eq('school_year_id', schoolYearId);
+    }
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(`Could not load general averages: ${error.message}`);
+    }
+    allGrades = (data || []).map((row: any) => ({
+      id: row.id,
+      student_id: row.student_id,
+      subject_id: row.subject_id,
+      section_id: row.section_id,
+      school_year_id: row.school_year_id,
+      quarter: row.quarter,
+      grade: Number(row.grade),
+      is_published: !!row.is_published,
+      recorded_by: row.recorded_by,
+    }));
+  } else {
+    allGrades = getLocalGrades().filter(
+      g => g.section_id === sectionId && (!schoolYearId || g.school_year_id === schoolYearId)
+    );
+  }
+
+  return students.map(s => {
     const studentGrades = allGrades.filter(g => g.student_id === s.id);
     // Group by subject_id
     const subjectMap: Record<string, { q1?: number; q2?: number; q3?: number; q4?: number }> = {};
@@ -266,8 +316,8 @@ export async function fetchGeneralAverages(
 
     return {
       student_id: s.id,
-      student_name: s.name || `${s.first_name || ''} ${s.last_name || ''}`.trim() || 'Student',
-      lrn: s.studentNumber || s.lrn || '—',
+      student_name: s.name,
+      lrn: s.lrn,
       general_average: genAvg,
       subject_ratings: subjectRatings,
       is_complete: isComplete,

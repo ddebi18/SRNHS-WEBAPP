@@ -6,6 +6,7 @@ import {
   fetchSubjects,
   fetchTeachingAssignments,
 } from '@/features/faculty/api';
+import { fetchSchoolYears } from '@/features/academics/api';
 import {
   fetchHydratedQuarterGrades,
   saveGrades,
@@ -33,6 +34,7 @@ export const GradesManager: React.FC = () => {
 
   const [selectedSection, setSelectedSection] = useState<string>('');
   const [selectedSubject, setSelectedSubject] = useState<string>('');
+  const [selectedSchoolYearId, setSelectedSchoolYearId] = useState<string>('');
   const [selectedQuarter, setSelectedQuarter] = useState<1 | 2 | 3 | 4>(1);
   const [isGenAvgModalOpen, setIsGenAvgModalOpen] = useState(false);
 
@@ -40,8 +42,20 @@ export const GradesManager: React.FC = () => {
   const [draftEdits, setDraftEdits] = useState<Record<string, { q1?: string; q2?: string; q3?: string; q4?: string }>>({});
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
 
-  // 1. Load Sections & Subjects & Assignments
+  // 1. Load Sections, Subjects, School Years & Assignments
+  const { data: schoolYears = [] } = useQuery({
+    queryKey: ['school_years'],
+    queryFn: fetchSchoolYears,
+  });
+
+  useEffect(() => {
+    if (!selectedSchoolYearId && schoolYears.length > 0) {
+      const active = schoolYears.find(sy => sy.is_active) || schoolYears[0];
+      if (active) setSelectedSchoolYearId(active.id);
+    }
+  }, [schoolYears, selectedSchoolYearId]);
   const { data: allSections = [] } = useQuery({
     queryKey: ['sections'],
     queryFn: fetchSections,
@@ -92,23 +106,24 @@ export const GradesManager: React.FC = () => {
     }
   }, [accessibleSubjects, selectedSubject]);
 
-  // 2. Fetch Grades for selected section & subject
+  // 2. Fetch Grades for selected section, subject, & school year
   const {
     data: studentGrades = [],
     isLoading: isLoadingGrades,
     refetch: refetchGrades,
   } = useQuery({
-    queryKey: ['grades', selectedSection, selectedSubject],
-    queryFn: () => fetchHydratedQuarterGrades(selectedSection, selectedSubject),
+    queryKey: ['grades', selectedSection, selectedSubject, selectedSchoolYearId],
+    queryFn: () => fetchHydratedQuarterGrades(selectedSection, selectedSubject, selectedSchoolYearId || undefined),
     enabled: !!selectedSection && !!selectedSubject,
   });
 
-  // Reset drafts when section/subject changes
+  // Reset drafts when section/subject/school year changes
   useEffect(() => {
     setDraftEdits({});
     setHasUnsavedChanges(false);
     setSaveSuccessMsg(null);
-  }, [selectedSection, selectedSubject]);
+    setSaveErrorMsg(null);
+  }, [selectedSection, selectedSubject, selectedSchoolYearId]);
 
   // 3. Mutation: Save Drafts
   const saveMutation = useMutation({
@@ -117,6 +132,7 @@ export const GradesManager: React.FC = () => {
         student_id: string;
         subject_id: string;
         section_id: string;
+        school_year_id?: string | null;
         quarter: 1 | 2 | 3 | 4;
         grade: number;
         recorded_by?: string | null;
@@ -133,6 +149,7 @@ export const GradesManager: React.FC = () => {
                 student_id,
                 subject_id: selectedSubject,
                 section_id: selectedSection,
+                school_year_id: selectedSchoolYearId || null,
                 quarter: q,
                 grade: num,
                 recorded_by: user?.id || null,
@@ -147,22 +164,36 @@ export const GradesManager: React.FC = () => {
     onSuccess: () => {
       setDraftEdits({});
       setHasUnsavedChanges(false);
+      setSaveErrorMsg(null);
       setSaveSuccessMsg('Grades saved successfully as drafts.');
       refetchGrades();
       queryClient.invalidateQueries({ queryKey: ['grades'] });
       setTimeout(() => setSaveSuccessMsg(null), 3000);
+    },
+    onError: (err: unknown) => {
+      setSaveErrorMsg(err instanceof Error ? err.message : 'Failed to save grades.');
     },
   });
 
   // 4. Mutation: Publish Quarter
   const publishMutation = useMutation({
     mutationFn: async () => {
-      await setQuarterPublicationStatus(selectedSection, selectedSubject, selectedQuarter, true);
+      await setQuarterPublicationStatus(
+        selectedSection,
+        selectedSubject,
+        selectedQuarter,
+        true,
+        selectedSchoolYearId || null
+      );
     },
     onSuccess: () => {
+      setSaveErrorMsg(null);
       setSaveSuccessMsg(`Quarter ${selectedQuarter} published. Visible to parents.`);
       refetchGrades();
       setTimeout(() => setSaveSuccessMsg(null), 3000);
+    },
+    onError: (err: unknown) => {
+      setSaveErrorMsg(err instanceof Error ? err.message : 'Failed to publish quarter grades.');
     },
   });
 
@@ -180,8 +211,8 @@ export const GradesManager: React.FC = () => {
 
   // 5. General Average data query
   const { data: generalAverages = [], isLoading: isLoadingGenAvg } = useQuery({
-    queryKey: ['general_averages', selectedSection],
-    queryFn: () => fetchGeneralAverages(selectedSection),
+    queryKey: ['general_averages', selectedSection, selectedSchoolYearId],
+    queryFn: () => fetchGeneralAverages(selectedSection, selectedSchoolYearId || undefined),
     enabled: isGenAvgModalOpen && !!selectedSection,
   });
 
@@ -257,8 +288,35 @@ export const GradesManager: React.FC = () => {
           </div>
         )}
 
-        {/* ── Selectors (Section & Subject & Quarter) ──────────────── */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-700/60">
+        {saveErrorMsg && (
+          <div className="p-3 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 rounded-xl text-xs font-medium flex items-center gap-2 border border-red-200 dark:border-red-800">
+            <span className="shrink-0 font-bold">!</span>
+            {saveErrorMsg}
+          </div>
+        )}
+
+        {/* ── Selectors (School Year & Section & Subject & Quarter) ── */}
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 dark:border-slate-700/60">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              School Year
+            </label>
+            <select
+              value={selectedSchoolYearId}
+              onChange={e => setSelectedSchoolYearId(e.target.value)}
+              className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              {schoolYears.length === 0 ? (
+                <option value="">Active S.Y.</option>
+              ) : (
+                schoolYears.map(sy => (
+                  <option key={sy.id} value={sy.id}>
+                    {sy.label}{sy.is_active ? ' (Active)' : ''}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
               Class Section

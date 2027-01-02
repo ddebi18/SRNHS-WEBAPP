@@ -6,7 +6,7 @@ import { Modal } from '@/components/ui/Modal';
 import { ViolationSeverityBadge } from '@/components/ui/StatusBadge';
 import { Users, Plus, ShieldCheck, AlertTriangle, Phone, Images, Eye, CheckCircle2, AlertCircle, Trash2, QrCode, Upload, GraduationCap, MapPin, Heart, Send, RefreshCw, Pencil } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { getStoredStudents, getStoredSections, getPhotosFromDb, deleteStudent, syncFromSupabase } from '@/features/faceRegistration/api';
+import { getStoredStudents, fetchSections, getPhotosFromDb, deleteStudent, syncFromSupabase } from '@/features/faceRegistration/api';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { Section as FRSection } from '@/features/faceRegistration/types';
 import { fetchViolations, createViolation, manageGuardianInvite, fetchStudentProfileById } from '@/features/students/api';
@@ -221,7 +221,7 @@ export const StudentManager: React.FC = () => {
           await syncFromSupabase();
         } catch {}
       }
-      const secs = getStoredSections();
+      const secs = await fetchSections().catch(() => []);
       setStoredSections(secs);
       refreshStudents(secs);
       fetchViolations().then(setViolations);

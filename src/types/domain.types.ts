@@ -44,6 +44,10 @@ export interface Section {
   name: string;
   adviser_id?: string | null;
   adviser_name?: string;
+  school_year_id?: string | null;
+  track_strand_id?: string | null;
+  capacity?: number | null;
+  is_locked?: boolean;
   created_at?: string;
 }
 

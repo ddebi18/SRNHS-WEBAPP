@@ -20,7 +20,8 @@ import {
   uploadAnnouncementAttachment,
   fetchAnnouncementRecipients,
 } from '@/features/announcements/api';
-import { getStoredSections } from '@/features/faceRegistration/api';
+import { fetchSections } from '@/features/faceRegistration/api';
+import { Section } from '@/features/faceRegistration/types';
 import { LoadingSpinner } from '@/components/ui/StateViews';
 import { cn } from '@/lib/utils';
 
@@ -44,13 +45,17 @@ export const AnnouncementsPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const sections = getStoredSections();
+  const [sections, setSections] = useState<Section[]>([]);
 
   const loadData = async () => {
     try {
       setLoading(true);
-      const data = await fetchAnnouncements();
+      const [data, secs] = await Promise.all([
+        fetchAnnouncements(),
+        fetchSections().catch(() => []),
+      ]);
       setAnnouncements(data);
+      setSections(secs);
     } catch (e) {
       console.warn('Failed to load announcements:', e);
     } finally {

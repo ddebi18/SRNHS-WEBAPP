@@ -140,40 +140,36 @@ export async function createSharedSession(params: CreateSharedSessionParams = {}
     created_at: new Date().toISOString(),
   };
 
-  // Always keep offline cache primed
-  offlineGrants.set(token, newGrant);
+  if (isSupabaseConfigured && supabase) {
+    const { data: rpcData, error: rpcError } = await supabase.rpc('create_shared_temp_session', {
+      p_label: label,
+      p_purpose: purpose,
+      p_ttl_minutes: ttlMinutes,
+      p_max_uses: maxUses,
+    });
 
-  if (isSupabaseConfigured && supabase && ttlMinutes > 0) {
-    try {
-      const { data: rpcData, error: rpcError } = await supabase.rpc('create_shared_temp_session', {
-        p_label: label,
-        p_purpose: purpose,
-        p_ttl_minutes: ttlMinutes,
-        p_max_uses: maxUses,
-      });
-
-      if (!rpcError && rpcData) {
-        const cloudGrant: StudentAccessGrant = {
-          id: rpcData.grant_id,
-          token: rpcData.token,
-          label: rpcData.label,
-          purpose: rpcData.purpose,
-          expires_at: rpcData.expires_at,
-          is_shared: true,
-          max_uses: rpcData.max_uses,
-          use_count: rpcData.use_count || 0,
-          is_active: rpcData.is_active ?? true,
-          status: 'pending',
-          created_at: new Date().toISOString(),
-        };
-        offlineGrants.set(cloudGrant.token, cloudGrant);
-        return cloudGrant;
-      }
-    } catch (err) {
-      console.warn('[tempAccess] Cloud shared session RPC notice, using memory store:', err);
+    if (rpcError || !rpcData) {
+      throw new Error(rpcError?.message || 'Could not create shared temporary-access session in database.');
     }
+
+    const cloudGrant: StudentAccessGrant = {
+      id: rpcData.grant_id,
+      token: rpcData.token,
+      label: rpcData.label,
+      purpose: rpcData.purpose,
+      expires_at: rpcData.expires_at,
+      is_shared: true,
+      max_uses: rpcData.max_uses,
+      use_count: rpcData.use_count || 0,
+      is_active: rpcData.is_active ?? true,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    };
+    return cloudGrant;
   }
 
+  // Offline / unconfigured fallback (tests & local-only mode)
+  offlineGrants.set(token, newGrant);
   return newGrant;
 }
 
@@ -181,23 +177,22 @@ export async function createSharedSession(params: CreateSharedSessionParams = {}
  * Revoke an active session early (Staff action)
  */
 export async function revokeSession(grantIdOrToken: string): Promise<boolean> {
+  if (isSupabaseConfigured && supabase) {
+    const { error } = await supabase
+      .from('student_access_grants')
+      .update({ is_active: false, status: 'revoked' })
+      .or(`id.eq.${grantIdOrToken},token.eq.${grantIdOrToken}`);
+    if (error) {
+      throw new Error(`Could not revoke temporary-access session: ${error.message}`);
+    }
+    return true;
+  }
+
   // Update offline store
   for (const [t, g] of offlineGrants.entries()) {
     if (g.id === grantIdOrToken || t === grantIdOrToken) {
       g.is_active = false;
       g.status = 'revoked';
-    }
-  }
-
-  if (isSupabaseConfigured && supabase) {
-    try {
-      await supabase
-        .from('student_access_grants')
-        .update({ is_active: false, status: 'revoked' })
-        .or(`id.eq.${grantIdOrToken},token.eq.${grantIdOrToken}`);
-      return true;
-    } catch (err) {
-      console.warn('[tempAccess] Cloud revoke warning:', err);
     }
   }
   return true;
@@ -216,33 +211,18 @@ export async function validateTempSession(token: string): Promise<ValidateSessio
     return { valid: false, reason: 'invalid_token' };
   }
 
-  const localGrant = offlineGrants.get(cleanToken);
-  if (localGrant) {
-    if (!localGrant.is_active || localGrant.status === 'revoked') {
-      return { valid: false, reason: 'revoked' };
-    }
-    if (new Date(localGrant.expires_at).getTime() <= Date.now() || localGrant.status === 'expired') {
-      localGrant.status = 'expired';
-      return { valid: false, reason: 'expired' };
-    }
-    if (localGrant.max_uses !== null && localGrant.max_uses !== undefined && localGrant.use_count >= localGrant.max_uses) {
-      return { valid: false, reason: 'max_uses_reached' };
-    }
-  }
-
   if (isSupabaseConfigured && supabase) {
-    try {
-      const { data: rpcData, error: rpcError } = await supabase.rpc('validate_temp_session', {
-        p_token: cleanToken,
-      });
+    const { data: rpcData, error: rpcError } = await supabase.rpc('validate_temp_session', {
+      p_token: cleanToken,
+    });
 
-      if (!rpcError && rpcData) {
-        return rpcData as ValidateSessionResponse;
-      }
-    } catch (err) {
-      console.warn('[tempAccess] Cloud session validate error, falling back to offline grants:', err);
+    if (rpcError || !rpcData) {
+      throw new Error(rpcError?.message || 'Could not validate temporary-access session.');
     }
+    return rpcData as ValidateSessionResponse;
   }
+
+  const localGrant = offlineGrants.get(cleanToken);
 
   // Memory fallback
   const grant = localGrant;

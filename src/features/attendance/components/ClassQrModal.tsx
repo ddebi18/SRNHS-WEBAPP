@@ -27,6 +27,7 @@ interface ClassQrModalProps {
   sectionName: string;
   subjectId: string;
   subjectTitle: string;
+  schoolYearId?: string | null;
   onStudentCheckedIn?: (studentName: string) => void;
 }
 
@@ -40,6 +41,7 @@ export const ClassQrModal: React.FC<ClassQrModalProps> = ({
   sectionName,
   subjectId,
   subjectTitle,
+  schoolYearId = null,
   onStudentCheckedIn,
 }) => {
   const [session, setSession] = useState<ClassQrSession | null>(null);
@@ -63,6 +65,7 @@ export const ClassQrModal: React.FC<ClassQrModalProps> = ({
         teacher_id: teacherId,
         section_id: sectionId,
         subject_id: subjectId,
+        school_year_id: schoolYearId,
         ttlSeconds: DEFAULT_TTL_SECONDS,
       });
       setSession(newSession);
@@ -73,7 +76,7 @@ export const ClassQrModal: React.FC<ClassQrModalProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [teacherId, sectionId, subjectId]);
+  }, [teacherId, sectionId, subjectId, schoolYearId]);
 
   const refreshAttendees = useCallback(async () => {
     const records = await fetchClassQrCheckins({ sectionId, subjectId });

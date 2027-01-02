@@ -199,9 +199,18 @@ export async function registerStudentWithProfile(input: StudentProfileInput): Pr
   // Validate schema
   const parsed = studentProfileSchema.parse(input);
   const studentId = generateUUID();
-  const sections = getStoredSections();
-  const sec = sections.find(s => s.id === parsed.section_id);
-  const sectionName = sec?.name || 'Section';
+  let sectionName = 'Section';
+  if (supabase && isSupabaseConfigured) {
+    const { data: secRow } = await supabase
+      .from('sections')
+      .select('name')
+      .eq('id', parsed.section_id)
+      .maybeSingle();
+    if (secRow?.name) sectionName = secRow.name;
+  } else {
+    const sec = getStoredSections().find(s => s.id === parsed.section_id);
+    if (sec?.name) sectionName = sec.name;
+  }
 
   // Normalize guardians
   const guardians: StudentGuardian[] = parsed.guardians.map(g => ({
@@ -257,93 +266,94 @@ export async function registerStudentWithProfile(input: StudentProfileInput): Pr
 
   // Sync to Supabase if configured
   if (supabase && isSupabaseConfigured) {
-    try {
-      const { error: stuErr } = await supabase.from('students').insert({
-        id: studentRecord.id,
-        lrn: studentRecord.lrn,
-        first_name: studentRecord.first_name,
-        middle_name: studentRecord.middle_name,
-        last_name: studentRecord.last_name,
-        suffix: studentRecord.suffix,
-        gender: studentRecord.gender,
-        sex: studentRecord.sex,
-        birthdate: studentRecord.birthdate,
-        religion: studentRecord.religion,
-        mother_tongue: studentRecord.mother_tongue,
-        ethnic_group: studentRecord.ethnic_group,
-        is_pwd: studentRecord.is_pwd,
-        is_4ps: studentRecord.is_4ps,
-        house_street: studentRecord.house_street,
-        barangay: studentRecord.barangay,
-        city_municipality: studentRecord.city_municipality,
-        province: studentRecord.province,
-        zip_code: studentRecord.zip_code,
-        prev_school_name: studentRecord.prev_school_name,
-        prev_grade_level: studentRecord.prev_grade_level,
-        prev_general_average: studentRecord.prev_general_average,
-        school_year_admitted: studentRecord.school_year_admitted,
-        grade_level: studentRecord.grade_level,
-        section_id: studentRecord.section_id,
-        parent_consent: true,
-        consent_date: studentRecord.consent_date,
-        photo_urls: [],
-      });
+    const { error: stuErr } = await supabase.from('students').insert({
+      id: studentRecord.id,
+      lrn: studentRecord.lrn,
+      first_name: studentRecord.first_name,
+      middle_name: studentRecord.middle_name,
+      last_name: studentRecord.last_name,
+      suffix: studentRecord.suffix,
+      gender: studentRecord.gender,
+      sex: studentRecord.sex,
+      birthdate: studentRecord.birthdate,
+      religion: studentRecord.religion,
+      mother_tongue: studentRecord.mother_tongue,
+      ethnic_group: studentRecord.ethnic_group,
+      is_pwd: studentRecord.is_pwd,
+      is_4ps: studentRecord.is_4ps,
+      house_street: studentRecord.house_street,
+      barangay: studentRecord.barangay,
+      city_municipality: studentRecord.city_municipality,
+      province: studentRecord.province,
+      zip_code: studentRecord.zip_code,
+      prev_school_name: studentRecord.prev_school_name,
+      prev_grade_level: studentRecord.prev_grade_level,
+      prev_general_average: studentRecord.prev_general_average,
+      school_year_admitted: studentRecord.school_year_admitted,
+      grade_level: studentRecord.grade_level,
+      section_id: studentRecord.section_id,
+      parent_consent: true,
+      consent_date: studentRecord.consent_date,
+      photo_urls: [],
+    });
 
-      if (stuErr) {
-        console.warn('[Students API] Supabase student insert warning:', stuErr.message);
-        throw new Error(stuErr.message);
-      }
+    if (stuErr) {
+      throw new Error(stuErr.message);
+    }
 
-      // Insert into guardians table
-      const guardianPayloads = guardians.map(g => ({
-        id: g.id,
-        student_id: studentRecord.id,
-        full_name: g.full_name || g.name,
-        relationship: g.relationship,
-        mobile_number: g.mobile_number || g.phone_number,
-        email: g.email || null,
-        address: g.address || null,
-        is_primary: g.is_primary,
-      }));
+    // Insert into guardians table
+    const guardianPayloads = guardians.map(g => ({
+      id: g.id,
+      student_id: studentRecord.id,
+      full_name: g.full_name || g.name,
+      relationship: g.relationship,
+      mobile_number: g.mobile_number || g.phone_number,
+      email: g.email || null,
+      address: g.address || null,
+      is_primary: g.is_primary,
+    }));
 
+    const { error: gErr } = await supabase.from('guardians').insert(guardianPayloads);
+    if (gErr) {
+      throw new Error(`Student saved, but guardian records failed: ${gErr.message}`);
+    }
+
+    // Backward compatible student_guardians insert
+    if (primaryG) {
       try {
-        await supabase.from('guardians').insert(guardianPayloads);
-      } catch (e) {
-        console.warn('[Students API] guardians insert note:', e);
-      }
-
-      // Backward compatible student_guardians insert
-      if (primaryG) {
-        try {
-          await supabase.from('student_guardians').insert({
-            id: primaryG.id,
-            student_id: studentRecord.id,
-            name: primaryG.name,
-            relationship: primaryG.relationship,
-            phone_number: primaryG.phone_number,
-            is_primary: true,
-          });
-        } catch {}
-      }
-
-      // Initial enrollment record
-      try {
-        await supabase.from('enrollments').insert({
+        await supabase.from('student_guardians').insert({
+          id: primaryG.id,
           student_id: studentRecord.id,
-          grade_level: studentRecord.grade_level,
-          section_id: studentRecord.section_id,
-          status: 'enrolled',
-          effective_date: new Date().toISOString().split('T')[0],
-          is_current: true,
+          name: primaryG.name,
+          relationship: primaryG.relationship,
+          phone_number: primaryG.phone_number,
+          is_primary: true,
         });
-      } catch (e) {
-        console.warn('[Students API] initial enrollment record note:', e);
-      }
-    } catch (err: any) {
-      if (err.message && err.message.includes('Rule A')) {
-        throw err;
-      }
-      console.warn('[Students API] Supabase error during registration, keeping local record:', err);
+      } catch {}
+    }
+
+    // Initial enrollment record with active school_year_id
+    const { data: activeSy, error: syErr } = await supabase
+      .from('school_years')
+      .select('id')
+      .eq('is_active', true)
+      .maybeSingle();
+
+    if (syErr) {
+      throw new Error(`Failed to resolve active school year for enrollment: ${syErr.message}`);
+    }
+
+    const { error: enrErr } = await supabase.from('enrollments').insert({
+      student_id: studentRecord.id,
+      school_year_id: activeSy?.id || null,
+      grade_level: studentRecord.grade_level,
+      section_id: studentRecord.section_id,
+      status: 'enrolled',
+      effective_date: new Date().toISOString().split('T')[0],
+      is_current: true,
+    });
+    if (enrErr) {
+      throw new Error(`Student saved, but enrollment record failed: ${enrErr.message}`);
     }
   }
 
@@ -417,9 +427,18 @@ export async function updateStudentProfileInfo(
   existingStudent?: Student | null
 ): Promise<Student> {
   const parsed = studentProfileSchema.parse(input);
-  const storedSections = getStoredSections();
-  const matchedSection = storedSections.find(s => s.id === parsed.section_id);
-  const sectionName = matchedSection?.name || existingStudent?.section_name || 'Unassigned';
+  let sectionName = existingStudent?.section_name || 'Unassigned';
+  if (supabase && isSupabaseConfigured) {
+    const { data: secRow } = await supabase
+      .from('sections')
+      .select('name')
+      .eq('id', parsed.section_id)
+      .maybeSingle();
+    if (secRow?.name) sectionName = secRow.name;
+  } else {
+    const matchedSection = getStoredSections().find(s => s.id === parsed.section_id);
+    if (matchedSection?.name) sectionName = matchedSection.name;
+  }
 
   const existingGuardians = existingStudent?.guardians || [];
   const guardians: Guardian[] = parsed.guardians.map((g, idx) => {

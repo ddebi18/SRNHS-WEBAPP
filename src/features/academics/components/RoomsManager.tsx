@@ -15,10 +15,11 @@ import {
 } from 'lucide-react';
 import { LordIcon, LORD_ICONS } from '@/components/motion/LordIcon';
 import {
-  getStoredRooms,
-  saveRooms,
-  generateUUID,
-} from '../academicsStorage';
+  fetchRooms,
+  createRoom,
+  updateRoom,
+  deleteRoom,
+} from '../api';
 
 const inputCls =
   'w-full px-3 py-2.5 text-xs md:text-sm rounded-lg border border-slate-200 dark:border-slate-700 ' +
@@ -28,6 +29,9 @@ const inputCls =
 export const RoomsManager: React.FC = () => {
   const { isAdmin } = useRole();
   const [rooms, setRooms] = useState<Room[]>([]);
+  const [, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Modal states
@@ -41,14 +45,22 @@ export const RoomsManager: React.FC = () => {
   const [roomCapacity, setRoomCapacity] = useState('45');
   const [formError, setFormError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setRooms(getStoredRooms());
-  }, []);
-
-  const persistRooms = (next: Room[]) => {
-    setRooms(next);
-    saveRooms(next);
+  const loadRooms = async () => {
+    setLoading(true);
+    setPageError(null);
+    try {
+      const data = await fetchRooms();
+      setRooms(data);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to load rooms from database.');
+    } finally {
+      setLoading(false);
+    }
   };
+
+  useEffect(() => {
+    loadRooms();
+  }, []);
 
   const totalCapacity = useMemo(() => {
     return rooms.reduce((acc, r) => acc + (r.capacity || 0), 0);
@@ -93,7 +105,7 @@ export const RoomsManager: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = roomName.trim();
     if (!name) {
@@ -118,36 +130,46 @@ export const RoomsManager: React.FC = () => {
       return;
     }
 
-    if (editingRoom) {
-      const updated = rooms.map(r =>
-        r.id === editingRoom.id
-          ? {
-              ...r,
-              name,
-              building: roomBuilding.trim() || 'Main Campus',
-              capacity: cap,
-            }
-          : r
-      );
-      persistRooms(updated);
-    } else {
-      const newRoom: Room = {
-        id: generateUUID(),
-        name,
-        building: roomBuilding.trim() || 'Main Campus',
-        capacity: cap,
-        created_at: new Date().toISOString(),
-      };
-      persistRooms([...rooms, newRoom]);
+    setSaving(true);
+    setFormError(null);
+    try {
+      if (editingRoom) {
+        const updated = await updateRoom(editingRoom.id, {
+          name,
+          building: roomBuilding.trim() || 'Main Campus',
+          capacity: cap,
+        });
+        setRooms(prev => prev.map(r => (r.id === editingRoom.id ? updated : r)));
+      } else {
+        const created = await createRoom({
+          name,
+          building: roomBuilding.trim() || 'Main Campus',
+          capacity: cap,
+        });
+        setRooms(prev => [...prev, created]);
+      }
+      setIsModalOpen(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save room.');
+    } finally {
+      setSaving(false);
     }
-
-    setIsModalOpen(false);
   };
 
-  const confirmDelete = () => {
+  const confirmDelete = async () => {
     if (!deleteTarget) return;
-    persistRooms(rooms.filter(r => r.id !== deleteTarget.id));
-    setDeleteTarget(null);
+    setSaving(true);
+    setPageError(null);
+    try {
+      await deleteRoom(deleteTarget.id);
+      setRooms(prev => prev.filter(r => r.id !== deleteTarget.id));
+      setDeleteTarget(null);
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'Failed to delete room.');
+      setDeleteTarget(null);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -179,6 +201,14 @@ export const RoomsManager: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* ── Error Banner ── */}
+      {pageError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+          <span>{pageError}</span>
+          <button onClick={loadRooms} className="underline font-semibold cursor-pointer">Retry</button>
+        </div>
+      )}
 
       {/* ── 2. Stat Summary Cards ── */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
@@ -360,9 +390,10 @@ export const RoomsManager: React.FC = () => {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#006937] hover:bg-[#008C4A] text-white shadow-sm transition-colors cursor-pointer"
+              disabled={saving}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#006937] hover:bg-[#008C4A] text-white shadow-sm transition-colors cursor-pointer disabled:opacity-50"
             >
-              {editingRoom ? 'Save Changes' : 'Create Room'}
+              {saving ? 'Saving...' : editingRoom ? 'Save Changes' : 'Create Room'}
             </button>
           </div>
         </form>

@@ -43,10 +43,11 @@ export function useRegisterStudentFace(): UseRegisterStudentFaceReturn {
       }
       const orderedFrames = frames as NonNullable<(typeof frames)[number]>[];
 
-       // Prefer descriptors captured at capture time; fall back to blob extraction.
-       let attempts = orderedFrames.map(frame =>
-         (frame as any).descriptor ? { descriptor: new Float32Array((frame as any).descriptor), failure: null } : null
-       );
+       // Prefer descriptors captured at capture time or supplied on payload; fall back to blob extraction.
+       let attempts = orderedFrames.map((frame, index) => {
+         const rawDesc = (frame as any).descriptor ?? payload.faceDescriptors?.[index];
+         return rawDesc ? { descriptor: new Float32Array(rawDesc), failure: null } : null;
+       });
        if (attempts.some(a => !a)) {
          const extracted = await extractDescriptorsFromBlobsWithDiagnostics(orderedFrames.map(frame => frame.blob));
          attempts = attempts.map((a, i) => a ?? ({ descriptor: extracted[i]!.descriptor, failure: extracted[i]!.failure } as any));

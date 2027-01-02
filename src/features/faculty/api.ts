@@ -22,25 +22,6 @@ export const facultyKeys = {
       : (['teaching_assignments', 'all'] as const),
 };
 
-// ── Fallback Seed Data ──────────────────────────────────────────────────────
-const FALLBACK_SUBJECTS: Subject[] = [
-  { id: 'sub-1', title: 'General Mathematics', name: 'General Mathematics', code: 'GEN-MATH', created_at: '' },
-  { id: 'sub-2', title: 'Science & Technology', name: 'Science & Technology', code: 'SCI-TECH', created_at: '' },
-  { id: 'sub-3', title: 'English for Academic & Professional Purposes', name: 'English for Academic & Professional Purposes', code: 'EAPP', created_at: '' },
-  { id: 'sub-4', title: 'Filipino: Komunikasyon at Pananaliksik', name: 'Filipino: Komunikasyon at Pananaliksik', code: 'FIL-KOM', created_at: '' },
-  { id: 'sub-5', title: 'Physical Education and Health', name: 'Physical Education and Health', code: 'PE-HEALTH', created_at: '' },
-  { id: 'sub-6', title: 'Empowerment Technologies (ICT)', name: 'Empowerment Technologies (ICT)', code: 'EMP-TECH', created_at: '' },
-];
-
-const FALLBACK_ROOMS: Room[] = [
-  { id: 'rm-1', name: 'Room 101', building: 'Building A', capacity: 45, created_at: '' },
-  { id: 'rm-2', name: 'Room 102', building: 'Building A', capacity: 45, created_at: '' },
-  { id: 'rm-3', name: 'Room 201', building: 'Building B', capacity: 45, created_at: '' },
-  { id: 'rm-4', name: 'Science Laboratory', building: 'Main Building', capacity: 50, created_at: '' },
-  { id: 'rm-5', name: 'Computer Laboratory', building: 'ICT Building', capacity: 40, created_at: '' },
-  { id: 'rm-6', name: 'School Gymnasium', building: 'Sports Complex', capacity: 200, created_at: '' },
-];
-
 // ── 1. Fetch Teachers ────────────────────────────────────────────────────────
 export async function fetchTeachers(): Promise<StaffProfile[]> {
   if (!supabase) return [];
@@ -118,22 +99,18 @@ export function useSections() {
 
 // ── 3. Fetch Subjects ────────────────────────────────────────────────────────
 export async function fetchSubjects(): Promise<Subject[]> {
-  if (!supabase) return FALLBACK_SUBJECTS;
+  if (!supabase) {
+    throw new Error('Supabase is not configured. Cannot load subjects.');
+  }
   const { data, error } = await supabase
     .from('subjects')
-    .select('id, title, code, description, created_at')
+    .select('id, title, name, code, description, created_at')
     .order('title');
 
   if (error) {
-    if (import.meta.env.DEV) {
-      console.warn('[faculty api] subjects query failed, using baseline:', error.message);
-    }
-    return FALLBACK_SUBJECTS;
+    throw new Error(`Could not load subjects: ${error.message}`);
   }
-  if (!data || data.length === 0) {
-    return FALLBACK_SUBJECTS;
-  }
-  return data.map((s: any) => ({
+  return (data || []).map((s: any) => ({
     id: s.id,
     title: s.title || s.name || 'Untitled Subject',
     name: s.name || s.title || 'Untitled Subject',
@@ -152,22 +129,18 @@ export function useSubjects() {
 
 // ── 4. Fetch Rooms ───────────────────────────────────────────────────────────
 export async function fetchRooms(): Promise<Room[]> {
-  if (!supabase) return FALLBACK_ROOMS;
+  if (!supabase) {
+    throw new Error('Supabase is not configured. Cannot load rooms.');
+  }
   const { data, error } = await supabase
     .from('rooms')
     .select('id, name, building, capacity, created_at')
     .order('name');
 
   if (error) {
-    if (import.meta.env.DEV) {
-      console.warn('[faculty api] rooms query failed, using baseline:', error.message);
-    }
-    return FALLBACK_ROOMS;
+    throw new Error(`Could not load rooms: ${error.message}`);
   }
-  if (!data || data.length === 0) {
-    return FALLBACK_ROOMS;
-  }
-  return data as Room[];
+  return (data || []) as Room[];
 }
 
 export function useRooms() {

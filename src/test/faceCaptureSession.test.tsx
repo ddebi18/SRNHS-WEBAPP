@@ -66,10 +66,10 @@ describe('useFaceCaptureSession', () => {
     sampledAt: performance.now(),
     face: angle === 'front'
       ? frontalFace
-      : { ...frontalFace, landmarks: [[100, 100], [200, 100], [165, 140], [120, 180], [180, 180]] },
+      : { ...frontalFace, landmarks: [[100, 100], [200, 100], [135, 140], [120, 180], [180, 180]] },
     poseCheck: checkRegistrationPose(angle, angle === 'front'
       ? frontalFace
-      : { ...frontalFace, landmarks: [[100, 100], [200, 100], [165, 140], [120, 180], [180, 180]] }),
+      : { ...frontalFace, landmarks: [[100, 100], [200, 100], [135, 140], [120, 180], [180, 180]] }),
     quality: { meanBrightness: 120, sharpness: 100 },
     frameCopyMs: 1,
     poseMs: 0.1,

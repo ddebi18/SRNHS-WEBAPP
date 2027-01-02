@@ -252,7 +252,7 @@ export async function fetchClassQrCheckins(filters: {
 
   let query = supabase
     .from('class_qr_checkins')
-    .select('id, student_id, section_id, subject_id, attendance_date, checked_in_at, students(first_name, last_name)')
+    .select('id, student_id, section_id, subject_id, attendance_date, checked_in_at')
     .eq('attendance_date', manilaDate())
     .order('checked_in_at', { ascending: false });
   if (filters.sectionId && filters.sectionId !== 'all') query = query.eq('section_id', filters.sectionId);
@@ -261,13 +261,132 @@ export async function fetchClassQrCheckins(filters: {
   const { data, error } = await query;
   if (error) throw new Error(`Could not load classroom QR attendance: ${error.message}`);
 
-  return (data || []).map((row: ClassQrCheckinQueryRow) => ({
+  // Resolve student names via get_assigned_class_roster so non-adviser subject teachers
+  // see student names without widening students_select RLS.
+  const targetSectionId = filters.sectionId && filters.sectionId !== 'all' ? filters.sectionId : null;
+  const { data: rosterData, error: rosterErr } = await supabase.rpc('get_assigned_class_roster', {
+    p_section_id: targetSectionId,
+  });
+  if (rosterErr) {
+    throw new Error(`Could not resolve student names for QR attendance: ${rosterErr.message}`);
+  }
+
+  const nameById = new Map<string, string>();
+  for (const r of (rosterData as Array<{ id: string; first_name?: string | null; last_name?: string | null }>) || []) {
+    const full = `${r.first_name || ''} ${r.last_name || ''}`.trim();
+    if (full) nameById.set(r.id, full);
+  }
+
+  return (data || []).map((row: Omit<ClassQrCheckinQueryRow, 'students'>) => ({
     id: row.id,
     student_id: row.student_id,
     section_id: row.section_id,
     subject_id: row.subject_id,
     attendance_date: row.attendance_date,
     checked_in_at: row.checked_in_at,
-    student_name: `${row.students?.[0]?.first_name || ''} ${row.students?.[0]?.last_name || ''}`.trim() || 'Enrolled Student',
+    student_name: nameById.get(row.student_id) || 'Enrolled Student',
   }));
+}
+
+export interface ClassroomAttendanceRecord {
+  id: string;
+  student_id: string;
+  section_id: string | null;
+  subject_id: string | null;
+  date: string;
+  status: AttendanceStatus;
+  marked_by: string | null;
+}
+
+export async function fetchClassroomAttendanceRecords(filters: {
+  sectionId?: string;
+  subjectId?: string;
+} = {}): Promise<ClassroomAttendanceRecord[]> {
+  if (!supabase || !isSupabaseConfigured) return [];
+
+  let query = supabase
+    .from('classroom_attendance')
+    .select('id, student_id, section_id, subject_id, date, status, marked_by')
+    .eq('date', manilaDate());
+
+  if (filters.sectionId && filters.sectionId !== 'all') {
+    query = query.eq('section_id', filters.sectionId);
+  }
+  if (filters.subjectId) {
+    query = query.eq('subject_id', filters.subjectId);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    throw new Error(`Could not load classroom attendance records: ${error.message}`);
+  }
+  return (data || []) as ClassroomAttendanceRecord[];
+}
+
+export async function saveClassroomAttendanceRecord(params: {
+  studentId: string;
+  sectionId?: string | null;
+  subjectId?: string | null;
+  status: AttendanceStatus;
+  markedBy?: string | null;
+}): Promise<ClassroomAttendanceRecord> {
+  if (!supabase || !isSupabaseConfigured) {
+    throw new Error('Supabase is not configured. Cannot save classroom attendance.');
+  }
+
+  const today = manilaDate();
+  const cleanSectionId = params.sectionId && params.sectionId !== 'all' ? params.sectionId : null;
+  const cleanSubjectId = params.subjectId || null;
+
+  let existingQuery = supabase
+    .from('classroom_attendance')
+    .select('id')
+    .eq('student_id', params.studentId)
+    .eq('date', today);
+
+  existingQuery = cleanSectionId
+    ? existingQuery.eq('section_id', cleanSectionId)
+    : existingQuery.is('section_id', null);
+  existingQuery = cleanSubjectId
+    ? existingQuery.eq('subject_id', cleanSubjectId)
+    : existingQuery.is('subject_id', null);
+
+  const { data: existing, error: findErr } = await existingQuery.maybeSingle();
+  if (findErr) {
+    throw new Error(`Could not check existing attendance record: ${findErr.message}`);
+  }
+
+  if (existing?.id) {
+    const { data, error } = await supabase
+      .from('classroom_attendance')
+      .update({
+        status: params.status,
+        marked_by: params.markedBy || null,
+      })
+      .eq('id', existing.id)
+      .select('id, student_id, section_id, subject_id, date, status, marked_by')
+      .single();
+    if (error || !data) {
+      throw new Error(`Could not update classroom attendance: ${error?.message || 'Unknown error'}`);
+    }
+    return data as ClassroomAttendanceRecord;
+  }
+
+  const { data, error } = await supabase
+    .from('classroom_attendance')
+    .insert({
+      student_id: params.studentId,
+      section_id: cleanSectionId,
+      subject_id: cleanSubjectId,
+      date: today,
+      status: params.status,
+      marked_by: params.markedBy || null,
+    })
+    .select('id, student_id, section_id, subject_id, date, status, marked_by')
+    .single();
+
+  if (error || !data) {
+    throw new Error(`Could not save classroom attendance: ${error?.message || 'Unknown error'}`);
+  }
+  return data as ClassroomAttendanceRecord;
 }

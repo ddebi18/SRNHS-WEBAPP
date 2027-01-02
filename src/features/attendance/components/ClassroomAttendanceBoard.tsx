@@ -6,20 +6,19 @@ import { Check, Clock, X, AlertCircle, BookOpen, Users, RefreshCw, QrCode } from
 import { mockNotificationAdapter } from '@/features/notifications/services/MockNotificationAdapter';
 import { supabaseRecognitionAdapter } from '../services/SupabaseRecognitionAdapter';
 import { fetchSections, fetchSectionRoster } from '@/features/faceRegistration/api';
+import { fetchActiveSchoolYear, fetchAllSectionSubjects } from '@/features/academics/api';
+import { fetchTeachingAssignments, fetchSubjects as fetchCloudSubjects } from '@/features/faculty/api';
 import { Section, Student } from '@/features/faceRegistration/types';
-import { Subject } from '@/types/domain.types';
+import { Subject, TeacherAssignment, SectionSubject } from '@/types/domain.types';
 import { cn } from '@/lib/utils';
-import { ClassQrCheckin, fetchClassQrCheckins } from '../api/classQrApi';
+import { isSupabaseConfigured } from '@/lib/supabase';
+import {
+  ClassQrCheckin,
+  fetchClassQrCheckins,
+  fetchClassroomAttendanceRecords,
+  saveClassroomAttendanceRecord,
+} from '../api/classQrApi';
 import { ClassQrModal } from './ClassQrModal';
-
-const LS_SUBJECTS = 'srnhs_academics_subjects_v1';
-function getStoredSubjects(): Subject[] {
-  try {
-    const raw = localStorage.getItem(LS_SUBJECTS);
-    if (raw) return JSON.parse(raw);
-  } catch {}
-  return [];
-}
 
 interface StudentAttendanceRow {
   student_id: string;
@@ -61,77 +60,175 @@ export const ClassroomAttendanceBoard: React.FC = () => {
   const [sections, setSections] = useState<Section[]>([]);
   const [selectedSection, setSelectedSection] = useState('');
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [assignments, setAssignments] = useState<TeacherAssignment[]>([]);
+  const [sectionSubjects, setSectionSubjects] = useState<SectionSubject[]>([]);
+  const [activeSchoolYearId, setActiveSchoolYearId] = useState<string | null>(null);
   const [selectedSubject, setSelectedSubject] = useState('');
   const [roster, setRoster] = useState<Student[]>([]);
   const [scanEvents, setScanEvents] = useState<RecognitionEvent[]>([]);
   const [qrCheckins, setQrCheckins] = useState<ClassQrCheckin[]>([]);
-  const [manualOverrides, setManualOverrides] = useState<Record<string, { status: AttendanceStatus; markedBy?: string }>>(loadStoredOverrides());
+  const [manualOverrides, setManualOverrides] = useState<Record<string, { status: AttendanceStatus; markedBy?: string }>>(
+    isSupabaseConfigured ? {} : loadStoredOverrides()
+  );
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [isClassQrOpen, setIsClassQrOpen] = useState(false);
-  const selectedSubjectId = subjects.find(subject => subject.title === selectedSubject)?.id;
 
-  // Filter sections by teacher ownership
+  // Filter sections by teacher ownership (adviser OR active teaching assignment)
   const authorizedSections = React.useMemo(() => {
     if (isAdmin) return sections;
+    const assignedSectionIds = new Set(assignments.map(a => a.section_id));
     return sections.filter(sec => {
       const sTeacherId = sec.teacherId || (sec as any).adviser_id;
-      const sTeacherName = sec.teacherName || (sec as any).adviser_name;
       if (sTeacherId && user?.id && sTeacherId === user.id) return true;
-      if (sTeacherName && user?.full_name && sTeacherName.toLowerCase().includes(user.full_name.toLowerCase())) return true;
-      if (!sTeacherId && !sTeacherName) return true;
+      if (assignedSectionIds.has(sec.id)) return true;
       return false;
     });
-  }, [sections, isAdmin, user]);
+  }, [sections, assignments, isAdmin, user]);
 
-  // Load sections and subjects on mount
-  useEffect(() => {
-    fetchSections().then(data => {
-      setSections(data);
-      if (!selectedSection) {
-        if (isTeacher) {
-          const firstAuthorized = data.find(s => {
-            const tId = s.teacherId || (s as any).adviser_id;
-            const tName = s.teacherName || (s as any).adviser_name;
-            return !tId || tId === user?.id || (user?.full_name && tName?.toLowerCase().includes(user.full_name.toLowerCase()));
-          });
-          setSelectedSection(firstAuthorized ? firstAuthorized.id : (data[0]?.id || ''));
-        } else {
-          setSelectedSection('all');
-        }
+  // Filter subjects for the selected section
+  const availableSubjects = React.useMemo(() => {
+    if (!selectedSection || selectedSection === 'all') return subjects;
+
+    if (isTeacher && user?.id) {
+      const assignedSubIds = new Set(
+        assignments
+          .filter(a => a.section_id === selectedSection && a.teacher_id === user.id)
+          .map(a => a.subject_id)
+      );
+      if (assignedSubIds.size > 0) {
+        return subjects.filter(sub => assignedSubIds.has(sub.id));
       }
-    });
-    const stored = getStoredSubjects();
-    setSubjects(stored);
-    if (stored.length > 0 && !selectedSubject && stored[0]) {
-      setSelectedSubject(stored[0].title);
+      // If teacher is adviser of this section, show section_subjects
+      const secObj = sections.find(s => s.id === selectedSection);
+      const isAdviser = secObj && (secObj.teacherId === user.id || (secObj as any).adviser_id === user.id);
+      if (isAdviser) {
+        const secSubIds = new Set(
+          sectionSubjects.filter(ss => ss.section_id === selectedSection).map(ss => ss.subject_id)
+        );
+        return subjects.filter(sub => secSubIds.has(sub.id));
+      }
+      return [];
     }
-  }, [isTeacher, user]);
+
+    const secSubIds = new Set(
+      sectionSubjects.filter(ss => ss.section_id === selectedSection).map(ss => ss.subject_id)
+    );
+    return secSubIds.size > 0 ? subjects.filter(sub => secSubIds.has(sub.id)) : subjects;
+  }, [subjects, assignments, sectionSubjects, sections, selectedSection, isTeacher, user]);
+
+  const selectedSubjectId = availableSubjects.find(subject => subject.title === selectedSubject)?.id;
+
+  // Load sections, subjects, teaching assignments, and active school year from Supabase
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError(null);
+    Promise.all([
+      fetchSections(),
+      fetchCloudSubjects(),
+      fetchAllSectionSubjects().catch(() => [] as SectionSubject[]),
+      fetchActiveSchoolYear().catch(() => null),
+      user?.id && isTeacher ? fetchTeachingAssignments(user.id) : Promise.resolve([] as TeacherAssignment[]),
+    ])
+      .then(([secsData, subsData, secSubsData, activeSy, assignData]) => {
+        if (cancelled) return;
+        setSections(secsData);
+        setSubjects(subsData);
+        setSectionSubjects(secSubsData);
+        setActiveSchoolYearId(activeSy?.id || null);
+        setAssignments(assignData);
+
+        if (!selectedSection) {
+          if (isTeacher) {
+            const assignedIds = new Set(assignData.map(a => a.section_id));
+            const firstAuth = secsData.find(s => s.teacherId === user?.id || assignedIds.has(s.id));
+            setSelectedSection(firstAuth ? firstAuth.id : '');
+          } else {
+            setSelectedSection('all');
+          }
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'Could not load classroom attendance setup.');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isTeacher, user?.id]);
+
+  // Keep selectedSubject in sync with availableSubjects for the selected section
+  useEffect(() => {
+    if (availableSubjects.length > 0) {
+      if (!selectedSubject || !availableSubjects.some(s => s.title === selectedSubject)) {
+        setSelectedSubject(availableSubjects[0]!.title);
+      }
+    } else {
+      setSelectedSubject('');
+    }
+  }, [availableSubjects, selectedSubject]);
 
   // Load roster when selected section changes
   useEffect(() => {
-    if (!selectedSection) return;
-    setIsLoading(true);
-    fetchSectionRoster(selectedSection).then(students => {
-      setRoster(students);
+    if (!selectedSection) {
+      setRoster([]);
       setIsLoading(false);
-    });
+      return;
+    }
+    setIsLoading(true);
+    fetchSectionRoster(selectedSection)
+      .then(students => {
+        setRoster(students);
+        setIsLoading(false);
+      })
+      .catch(err => {
+        setLoadError(err instanceof Error ? err.message : 'Could not load section roster.');
+        setIsLoading(false);
+      });
   }, [selectedSection]);
 
   useEffect(() => {
     let cancelled = false;
     if (!selectedSubjectId) {
       setQrCheckins([]);
+      if (isSupabaseConfigured) setManualOverrides({});
       return;
     }
 
-    fetchClassQrCheckins({
-      sectionId: selectedSection,
-      subjectId: selectedSubjectId,
-    }).then(records => {
-      if (!cancelled) setQrCheckins(records);
-    }).catch(err => {
-      console.warn('Failed to load classroom QR check-ins:', err);
-    });
+    Promise.all([
+      fetchClassQrCheckins({
+        sectionId: selectedSection,
+        subjectId: selectedSubjectId,
+      }),
+      isSupabaseConfigured
+        ? fetchClassroomAttendanceRecords({
+            sectionId: selectedSection,
+            subjectId: selectedSubjectId,
+          })
+        : Promise.resolve([]),
+    ])
+      .then(([records, attendanceRows]) => {
+        if (cancelled) return;
+        setQrCheckins(records);
+        if (isSupabaseConfigured) {
+          const mapped: Record<string, { status: AttendanceStatus; markedBy?: string }> = {};
+          for (const row of attendanceRows) {
+            mapped[row.student_id] = {
+              status: row.status,
+              markedBy: row.marked_by ? 'Teacher (Saved)' : undefined,
+            };
+          }
+          setManualOverrides(mapped);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'Failed to load classroom attendance data.');
+        }
+      });
 
     return () => {
       cancelled = true;
@@ -158,20 +255,44 @@ export const ClassroomAttendanceBoard: React.FC = () => {
 
   const handleRefresh = async () => {
     setIsLoading(true);
+    setLoadError(null);
     await loadScans();
     if (selectedSubjectId) {
       try {
-        setQrCheckins(await fetchClassQrCheckins({
-          sectionId: selectedSection,
-          subjectId: selectedSubjectId,
-        }));
+        const [records, attendanceRows] = await Promise.all([
+          fetchClassQrCheckins({
+            sectionId: selectedSection,
+            subjectId: selectedSubjectId,
+          }),
+          isSupabaseConfigured
+            ? fetchClassroomAttendanceRecords({
+                sectionId: selectedSection,
+                subjectId: selectedSubjectId,
+              })
+            : Promise.resolve([]),
+        ]);
+        setQrCheckins(records);
+        if (isSupabaseConfigured) {
+          const mapped: Record<string, { status: AttendanceStatus; markedBy?: string }> = {};
+          for (const row of attendanceRows) {
+            mapped[row.student_id] = {
+              status: row.status,
+              markedBy: row.marked_by ? 'Teacher (Saved)' : undefined,
+            };
+          }
+          setManualOverrides(mapped);
+        }
       } catch (err) {
-        console.warn('Failed to refresh classroom QR check-ins:', err);
+        setLoadError(err instanceof Error ? err.message : 'Failed to refresh classroom attendance.');
       }
     }
     if (selectedSection) {
-      const students = await fetchSectionRoster(selectedSection);
-      setRoster(students);
+      try {
+        const students = await fetchSectionRoster(selectedSection);
+        setRoster(students);
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : 'Could not load section roster.');
+      }
     }
     setIsLoading(false);
   };
@@ -230,9 +351,25 @@ export const ClassroomAttendanceBoard: React.FC = () => {
     return counts;
   }, [rows]);
 
-  // ponytail: localStorage overrides only; move to DB when classroom_attendance table is in use
   const handleStatusChange = async (studentId: string, newStatus: AttendanceStatus) => {
     if (!canMarkAttendance) return; // Only teachers may mark attendance
+    setSaveError(null);
+
+    if (isSupabaseConfigured) {
+      try {
+        await saveClassroomAttendanceRecord({
+          studentId,
+          sectionId: selectedSection,
+          subjectId: selectedSubjectId || null,
+          status: newStatus,
+          markedBy: user?.id || null,
+        });
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : 'Could not save attendance status.');
+        return;
+      }
+    }
+
     const updated = {
       ...manualOverrides,
       [studentId]: {
@@ -241,7 +378,9 @@ export const ClassroomAttendanceBoard: React.FC = () => {
       },
     };
     setManualOverrides(updated);
-    saveStoredOverrides(updated);
+    if (!isSupabaseConfigured) {
+      saveStoredOverrides(updated);
+    }
 
     if (newStatus === 'absent') {
       const student = rows.find(s => s.student_id === studentId);
@@ -316,13 +455,13 @@ export const ClassroomAttendanceBoard: React.FC = () => {
 
             <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#06180F] rounded-md border border-slate-200 dark:border-emerald-800/40 px-3 py-2">
               <BookOpen className="w-4 h-4 text-primary dark:text-emerald-400 shrink-0" />
-              {subjects.length > 0 ? (
+              {availableSubjects.length > 0 ? (
                 <select
                   value={selectedSubject}
                   onChange={e => setSelectedSubject(e.target.value)}
                   className="bg-transparent text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
                 >
-                  {subjects.map(sub => (
+                  {availableSubjects.map(sub => (
                     <option key={sub.id} value={sub.title} className="dark:bg-slate-900">
                       {sub.title}
                     </option>
@@ -357,6 +496,12 @@ export const ClassroomAttendanceBoard: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {(loadError || saveError) && (
+        <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-700 dark:text-rose-300">
+          {saveError || loadError}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 dark:bg-emerald-800/40 border border-slate-200 dark:border-emerald-800/40 rounded-lg overflow-hidden">
         {[
@@ -544,8 +689,9 @@ export const ClassroomAttendanceBoard: React.FC = () => {
           teacherId={user?.id || 'teacher-current'}
           sectionId={selectedSection}
           sectionName={sections.find(s => s.id === selectedSection)?.name || 'Class Section'}
-          subjectId={subjects.find(s => s.title === selectedSubject)?.id || selectedSubject}
+          subjectId={selectedSubjectId || selectedSubject}
           subjectTitle={selectedSubject}
+          schoolYearId={activeSchoolYearId}
           onStudentCheckedIn={() => {
             handleRefresh();
           }}

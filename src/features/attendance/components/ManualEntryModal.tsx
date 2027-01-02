@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Modal } from '@/components/ui/Modal';
 import { EventType } from '@/types/domain.types';
 import { supabaseRecognitionAdapter } from '../services/SupabaseRecognitionAdapter';
-import { getStoredSections } from '@/features/faceRegistration/api';
+import { fetchSections } from '@/features/faceRegistration/api';
 
 interface ManualEntryModalProps {
   isOpen: boolean;
@@ -21,12 +21,23 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({ isOpen, onCl
 
   useEffect(() => {
     if (!isOpen) return;
-    const secs = getStoredSections();
-    const names = secs.map(s => s.name);
-    setAvailableSections(names);
-    if (names.length > 0 && !sectionName) {
-      setSectionName(names[0] || '');
-    }
+    let active = true;
+    fetchSections()
+      .then(secs => {
+        if (!active) return;
+        const names = secs.map(s => s.name);
+        setAvailableSections(names);
+        if (names.length > 0 && !sectionName) {
+          setSectionName(names[0] || '');
+        }
+      })
+      .catch(err => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Failed to load sections.');
+      });
+    return () => {
+      active = false;
+    };
   }, [isOpen]);
 
   const handleSubmit = async (e: React.FormEvent) => {

@@ -531,8 +531,6 @@ function dbRowToSection(row: any): Section {
 export async function syncFromSupabase(): Promise<{ students: number; sections: number } | null> {
   if (!isSupabaseConfigured || !supabase) return null;
   try {
-    const localSections = getStoredSections();
-
     // 1. Fetch sections from Supabase (join adviser profile for name display)
     const { data: sectionRows, error: secErr } = await supabase
       .from('sections')
@@ -543,46 +541,21 @@ export async function syncFromSupabase(): Promise<{ students: number; sections: 
       console.warn('[Supabase] Sections fetch note:', secErr.message);
     }
 
-    const dbSections: Section[] = (sectionRows || []).map(dbRowToSection);
-    const sectionMap = new Map<string, Section>();
+    const dbSections: Section[] = (sectionRows || []).map((row: any) => ({
+      id: row.id,
+      name: row.name,
+      grade_level: row.grade_level,
+      gradeLevel: `Grade ${row.grade_level}`,
+      teacherId: row.adviser_id || '',
+      adviser_id: row.adviser_id || null,
+      adviser_name: row.staff_profiles?.full_name || row.staff_profiles?.email || undefined,
+    }));
 
-    // Seed with local sections
-    localSections.forEach(s => {
-      if (isValidUUID(s.id)) sectionMap.set(s.id, s);
-    });
-    // Overlay cloud sections
-    dbSections.forEach(s => {
-      const existing = sectionMap.get(s.id);
-      sectionMap.set(s.id, {
-        ...s,
-        totalStudents: existing?.totalStudents ?? 0,
-        registeredStudents: existing?.registeredStudents ?? 0,
-      });
-    });
-
-    const mergedSections = Array.from(sectionMap.values());
+    // Cloud sections are authoritative; never push stale local sections back to cloud.
+    const mergedSections = dbSections;
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY_SECTIONS, JSON.stringify(mergedSections));
     } catch { }
-
-    // Cloud push: if local has sections not in Supabase, push them
-    const dbSectionIdSet = new Set(dbSections.map(s => s.id));
-    const missingInCloud = localSections.filter(s => isValidUUID(s.id) && !dbSectionIdSet.has(s.id));
-    if (missingInCloud.length > 0) {
-      const pushRows = missingInCloud.map(s => ({
-        id: s.id,
-        name: s.name,
-        grade_level: s.gradeLevel === 'Grade 12' ? 12
-          : s.gradeLevel === 'Grade 11' ? 11
-            : s.gradeLevel === 'Grade 10' ? 10
-              : 10,
-        adviser_id: (s.teacherId && isValidUUID(s.teacherId)) ? s.teacherId : null,
-      }));
-      supabase.from('sections').upsert(pushRows, { onConflict: 'id' }).then(({ error }) => {
-        if (error) console.warn('[Supabase] Error uploading local sections:', error.message);
-        else console.log(`[Supabase] ✓ Pushed ${pushRows.length} local section(s) to cloud`);
-      });
-    }
 
     // 2. Fetch students from Supabase (use scoped RPC for face descriptors; fall back to base columns)
     let studentRows: any[] | null = null;
@@ -890,6 +863,30 @@ export function saveStoredSections(sections: Section[]): void {
 }
 
 export async function fetchSections(): Promise<Section[]> {
+  if (isSupabaseConfigured && supabase) {
+    const { data, error } = await supabase
+      .from('sections')
+      .select('id, name, grade_level, adviser_id, staff_profiles(id, full_name, email)')
+      .order('grade_level')
+      .order('name');
+
+    if (error) {
+      throw new Error(`Could not load sections: ${error.message}`);
+    }
+
+    const students = getStoredStudents();
+    return (data || []).map(row => {
+      const sec = dbRowToSection(row);
+      const secStudents = students.filter(s => s.sectionId === sec.id);
+      const regStudents = secStudents.filter(s => s.faceRegistrationStatus === 'registered');
+      return {
+        ...sec,
+        totalStudents: secStudents.length,
+        registeredStudents: regStudents.length,
+      };
+    });
+  }
+
   await new Promise(r => setTimeout(r, 50));
   const sections = getStoredSections();
   const students = getStoredStudents();
@@ -948,6 +945,44 @@ export async function fetchRegistrableSections(
 }
 
 export async function fetchSectionRoster(sectionId: string): Promise<Student[]> {
+  if (isSupabaseConfigured && supabase) {
+    const targetSectionId = sectionId && sectionId !== 'all' && isValidUUID(sectionId) ? sectionId : null;
+    const { data, error } = await supabase.rpc('get_assigned_class_roster', {
+      p_section_id: targetSectionId,
+    });
+
+    if (error) {
+      throw new Error(`Could not load section roster: ${error.message}`);
+    }
+
+    const localById = new Map(getStoredStudents().map(s => [s.id, s]));
+    const sections = await fetchSections();
+    const secById = new Map(sections.map(s => [s.id, s]));
+
+    return Promise.all(
+      ((data as any[]) || []).map(async row => {
+        const local = localById.get(row.id);
+        const dbPhotos = await getPhotosFromDb(row.id);
+        const fullName = [row.first_name, row.last_name].filter(Boolean).join(' ') || 'Student';
+        const secName = secById.get(row.section_id)?.name || local?.sectionName || '';
+        const hasLocalPhotos = Boolean(dbPhotos?.front || local?.photoUrl);
+
+        return {
+          id: row.id,
+          name: fullName,
+          studentNumber: row.lrn || '',
+          sectionId: row.section_id || '',
+          sectionName: secName,
+          faceRegistrationStatus: hasLocalPhotos ? ('registered' as const) : (local?.faceRegistrationStatus || 'unregistered'),
+          photoUrl: dbPhotos?.front || local?.photoUrl,
+          registeredPhotos: dbPhotos ? dbPhotos : local?.registeredPhotos,
+          guardianName: local?.guardianName,
+          guardianPhone: local?.guardianPhone,
+        };
+      })
+    );
+  }
+
   await new Promise(r => setTimeout(r, 150));
   const students = getStoredStudents();
   const sectionStudents =
